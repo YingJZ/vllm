@@ -1839,7 +1839,7 @@ class ModelRunner(GPUModelRunnerBase[ModelInputForGPUWithSamplingMetadata]):
             model_forward_start.record()
 
         if not bypass_model_exec:
-            with set_forward_context(model_input.attn_metadata,
+            with set_forward_context(model_input.attn_metadata,     # set_forward_context 会设置包含 slot_map 的 forward_context 信息，最终会被 Attention 调用
                                      self.vllm_config, virtual_engine):
                 hidden_or_intermediate_states = model_executable(
                     input_ids=model_input.input_tokens,

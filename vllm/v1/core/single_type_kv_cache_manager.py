@@ -74,13 +74,15 @@ class SingleTypeKVCacheManager(ABC):
         num_required_blocks = cdiv(num_tokens, self.block_size)
         num_new_blocks = (num_required_blocks - len(new_computed_blocks) -
                           len(self.req_to_blocks[request_id]))
+            #  = 需要的block数量 - 本轮中命中cache的block数量 - 当前request之前分配的block数量
         # If a computed block of a request is an eviction candidate (in the
         # free queue and ref_cnt == 0), it will be changed from a free block
         # to a computed block when the request is allocated, so we also count
         # it as needed to be allocated.
+        # 本轮中命中cache的block中，ref_cnt为0的block已经被放入free queue，要复用的话也要算入需要分配的block数量中
         num_evictable_computed_blocks = sum(
             blk.ref_cnt == 0 and not blk.is_null
-            for blk in new_computed_blocks)
+            for blk in new_computed_blocks)    
         return num_new_blocks + num_evictable_computed_blocks
 
     def save_new_computed_blocks(
@@ -102,6 +104,7 @@ class SingleTypeKVCacheManager(ABC):
             self.num_cached_block[request_id] = len(new_computed_blocks)
         else:
             # A running request. Should not have new computed blocks.
+            # 这是因为 new_computed_blocks 是前缀缓存，每个 request 只会在 prefill 阶段被触发一次
             assert len(new_computed_blocks) == 0
 
     def allocate_new_blocks(self, request_id: str,
@@ -272,6 +275,7 @@ class FullAttentionManager(SingleTypeKVCacheManager):
             else:
                 break
         if use_eagle and computed_blocks[0]:
+            # 如果使用 eagle（speculative decoding），需要把最后一个命中的块弹出（因为 eagle 需要多算一个 token 以获得 logits
             for computed in computed_blocks:
                 computed.pop()
         return computed_blocks

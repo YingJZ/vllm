@@ -451,6 +451,7 @@ class LLM:
             considered legacy and may be deprecated in the future. You should
             instead pass them via the `inputs` parameter.
         """
+        # 运行器类型检查：首先，方法会检查 llm_engine 的运行器（runner）类型是否支持生成任务（如 "generate" 或 "transcription"）。如果模型加载时指定了不支持生成的任务（如 "pooling"），则会抛出错误
         runner_type = self.llm_engine.model_config.runner_type
         if runner_type not in ["generate", "transcription"]:
             messages = [
@@ -468,6 +469,7 @@ class LLM:
 
             raise ValueError(" ".join(messages))
 
+        # 为了向后兼容，代码会检查是否使用了旧版的 prompt_token_ids 参数。如果使用了，它会调用内部的 _convert_v1_inputs 方法，将这些输入统一转换为新的 PromptType 格式
         if prompt_token_ids is not None:
             parsed_prompts = self._convert_v1_inputs(
                 prompts=cast(Optional[Union[str, list[str]]], prompts),
@@ -477,6 +479,7 @@ class LLM:
             parsed_prompts = cast(Union[PromptType, Sequence[PromptType]],
                                   prompts)
 
+        # 配置引导式解码
         if isinstance(guided_options_request, dict):
             if len(guided_options_request) > 1:
                 raise ValueError(
@@ -485,10 +488,12 @@ class LLM:
             guided_options_request = GuidedDecodingRequest(
                 **guided_options_request)
 
+        # 如果用户没有提供 sampling_params，设置为默认值
         if sampling_params is None:
             # Use default sampling params.
             sampling_params = self.get_default_sampling_params()
 
+        # define how a long prompt should be shortened (truncated) to fit within the model's maximum length
         tokenization_kwargs: dict[str, Any] = {}
         truncate_prompt_tokens = None
         if isinstance(sampling_params, SamplingParams):
@@ -1478,6 +1483,8 @@ class LLM:
             raise ValueError("The lengths of prompts and lora_request "
                              "must be the same.")
 
+        # 这段代码的作用：处理引导解码参数
+        # 详细解释：https://g.co/gemini/share/f80b556762e1
         for sp in params if isinstance(params, Sequence) else (params, ):
             if isinstance(sp, SamplingParams):
                 self._add_guided_params(sp, guided_options)

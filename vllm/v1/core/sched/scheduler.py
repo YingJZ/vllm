@@ -119,7 +119,7 @@ class Scheduler(SchedulerInterface):
         # KV Connector: requests in process of async KV loading or recving
         self.finished_recving_kv_req_ids: set[str] = set()
 
-        # Encoder-related.
+        # Encoder-related. 计算 encoder 相关的 token 预算和 cache 大小，并初始化 EncoderCacheManager，用于管理多模态/视觉等 encoder 的缓存
         # Calculate encoder cache size if applicable
         # NOTE: For now we use the same budget for both compute and space.
         # This can be changed when we make encoder cache for embedding caching
@@ -174,10 +174,10 @@ class Scheduler(SchedulerInterface):
         # chunked prefills, prefix caching, speculative decoding,
         # and the "jump decoding" optimization in the future.
 
-        scheduled_new_reqs: list[Request] = []
-        scheduled_resumed_reqs: list[Request] = []
-        scheduled_running_reqs: list[Request] = []
-        preempted_reqs: list[Request] = []
+        scheduled_new_reqs: list[Request] = []       # 本轮新被调度的请求
+        scheduled_resumed_reqs: list[Request] = []   # 本轮被恢复的请求
+        scheduled_running_reqs: list[Request] = []   # 本轮继续运行的请求
+        preempted_reqs: list[Request] = []           # 本轮被抢占的请求
 
         # NOTE: structured_output_request_ids maps
         # a request's (request that uses structured output)
@@ -185,32 +185,39 @@ class Scheduler(SchedulerInterface):
         # This will helps us determine to slice the grammar bitmask
         # and only applies valid mask for requests that
         # uses structured decoding.
+        # key: 使用 structured output 的请求ID
+        # value: 该请求在 running 列表中的索引
         structured_output_request_ids: dict[str, int] = {}
 
-        req_to_new_block_ids: dict[str, tuple[list[int], ...]] = {}
-        num_scheduled_tokens: dict[str, int] = {}
-        token_budget = self.max_num_scheduled_tokens
-        # Encoder-related.
+        req_to_new_block_ids: dict[str, tuple[list[int], ...]] = {}    # 每个请求分配到的新 block id 列表
+        num_scheduled_tokens: dict[str, int] = {}                      # 每个请求本轮被调度了多少 token
+        token_budget = self.max_num_scheduled_tokens                   # 本轮调度可分配的 token 预算
+
+        # Encoder-related. encoder 相关的调度与预算
         scheduled_encoder_inputs: dict[str, list[int]] = {}
         encoder_budget = self.max_num_encoder_input_tokens
-        # Spec decode-related.
+        # Spec decode-related.  speculative decoding 相关的调度信息
         scheduled_spec_decode_tokens: dict[str, list[int]] = {}
 
         # For logging.
         scheduled_timestamp = time.monotonic()
 
-        # First, schedule the RUNNING requests.
+        # First, schedule the RUNNING requests. 优先保证 RUNNING 请求的调度
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
 
+            # 本轮调度所需要的 token 数量 (这个式子同时适用于 prefill 和 decode 阶段)
             num_new_tokens = (request.num_tokens_with_spec -
-                              request.num_computed_tokens)
+                             request.num_computed_tokens)  
+
+            # long_prefill_token_threshold 是一个阈值，用于限制每次 prefill（预填充）阶段最多分配多少 token，防止单个请求一次性分配太多 token，影响调度公平性和响应延迟
+            # 如果 num_new_tokens 超过了这个阈值，则本轮最多只分配 long_prefill_token_threshold 个 token
             if (0 < self.scheduler_config.long_prefill_token_threshold <
                     num_new_tokens):
                 num_new_tokens = (
                     self.scheduler_config.long_prefill_token_threshold)
-            num_new_tokens = min(num_new_tokens, token_budget)
+            num_new_tokens = min(num_new_tokens, token_budget) 
 
             # Make sure the input position does not exceed the max model len.
             # This is necessary when using spec decoding.
@@ -227,7 +234,7 @@ class Scheduler(SchedulerInterface):
                      request, request.num_computed_tokens, num_new_tokens,
                      encoder_budget)
 
-            if num_new_tokens == 0:
+            if num_new_tokens == 0: # 本轮调度没有分配 token，说明该请求无法被调度
                 # The request cannot be scheduled because one of the following
                 # reasons:
                 # 1. No new tokens to schedule. This may happen when PP>1 and
@@ -241,10 +248,13 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
+            # 计算本轮调度中“draft token”的数量 (speculative decoding)
             num_draft_tokens = max(
                 num_new_tokens + request.num_computed_tokens -
                 request.num_tokens, 0)
 
+            # 为 request 分配新的 block，使其拥有足够的 slot
+            # 如果分配失败，则会不断抢占一个低优先级的请求，直到分配成功为止
             while True:
                 new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
@@ -341,6 +351,9 @@ class Scheduler(SchedulerInterface):
                 # KVTransfer: skip request if still waiting for remote kvs.
                 if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                     is_ready = self._update_waiting_for_remote_kv(request)
+                    # 如果 KV 块已经从其它 Worker 接收完成，则将请求状态改为 WAITING
+                    # 并且 _update_waiting_for_remote_kv 这个函数内还会完成 KV 块的缓存
+                    # 即 self.coordinator.cache_blocks(...)
                     if is_ready:
                         request.status = RequestStatus.WAITING
                     else:
@@ -376,8 +389,8 @@ class Scheduler(SchedulerInterface):
                 load_kv_async = False
 
                 # Get already-cached tokens.
-                if request.num_computed_tokens == 0:
-                    # Get locally-cached tokens.
+                if request.num_computed_tokens == 0: # 还没有被计算过，说明是这个请求第一次被调度，进行 prefill
+                    # Get locally-cached tokens. 获取本地缓存的前缀缓存命中
                     new_computed_blocks, num_new_local_computed_tokens = \
                         self.kv_cache_manager.get_computed_blocks(
                             request)
@@ -476,7 +489,7 @@ class Scheduler(SchedulerInterface):
                     structured_output_request_ids[request.request_id] = (
                         req_index)
                 req_index += 1
-                self.running.append(request)
+                self.running.append(request)    # 将请求加入 RUNNING 队列
                 if self.log_stats:
                     request.record_event(EngineCoreEventType.SCHEDULED,
                                          scheduled_timestamp)
@@ -532,18 +545,21 @@ class Scheduler(SchedulerInterface):
             num_common_prefix_blocks = (
                 self.kv_cache_manager.get_num_common_prefix_blocks(
                     any_request, len(self.running)))
-
+        
+        # 生成结构化输出请求的语法掩码
         grammar_bitmask = self.structured_output_manager.grammar_bitmask(
             self.requests,
             structured_output_request_ids,
             scheduled_spec_decode_tokens,
         )
         # Construct the scheduler output.
+        # 将本轮新调度的请求（即刚刚进入 running 的请求）转换为 NewRequestData 对象，包含请求和分配到的新 block id 信息
         new_reqs_data = [
             NewRequestData.from_request(req,
                                         req_to_new_block_ids[req.request_id])
             for req in scheduled_new_reqs
         ]
+        # 构造本轮继续/恢复运行请求的数据结构
         cached_reqs_data = self._make_cached_request_data(
             scheduled_running_reqs,
             scheduled_resumed_reqs,
@@ -582,7 +598,9 @@ class Scheduler(SchedulerInterface):
             batch = KVEventBatch(ts=time.time(), events=events)
             self.kv_event_publisher.publish(batch)
 
-        self._update_after_schedule(scheduler_output)
+        # 1. 更新 request.num_computed_tokens
+        # 2. 清空 finished_req_ids
+        self._update_after_schedule(scheduler_output) 
         return scheduler_output
 
     def _update_after_schedule(

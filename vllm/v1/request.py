@@ -76,8 +76,8 @@ class Request:
         self.prompt_token_ids = prompt_token_ids
         self.num_prompt_tokens = len(self.prompt_token_ids)
         self._output_token_ids: list[int] = []
-        self._all_token_ids: list[int] = self.prompt_token_ids.copy()
-        self.spec_token_ids: list[int] = []
+        self._all_token_ids: list[int] = self.prompt_token_ids.copy()   # prompt + 已生成 output
+        self.spec_token_ids: list[int] = []                          # speculative decoding 生成的 draft token
         self.num_computed_tokens = 0
         self.cache_salt: Optional[str] = cache_salt
 

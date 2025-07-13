@@ -207,6 +207,8 @@ class LLMEngine:
 
         if n == 1:
             # Make a new RequestState and queue.
+            # OutputProcessor 类的核心作用是处理来自核心推理引擎 (EngineCore) 的原始输出，并将其转换为用户友好的、结构化的最终输出，使 EngineCore 可以专注于高性能的并行计算
+            # 这里的 output_processor.add_request 方法的作用是通知 OutputProcessor 有一个新的请求进入系统
             self.output_processor.add_request(request, prompt_str, None, 0)
             # Add the request to EngineCore.
             self.engine_core.add_request(request)

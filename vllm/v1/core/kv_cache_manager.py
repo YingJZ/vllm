@@ -176,6 +176,8 @@ class KVCacheManager:
         computed_blocks, num_new_computed_tokens = (
             self.coordinator.find_longest_cache_hit(block_hashes,
                                                     max_cache_hit_length))
+            # computed_blocks 是通过前缀缓存命中找到的已计算块列表，按 group 分组
+            # num_new_computed_tokens 是本轮调度中，通过前缀缓存命中找到的已计算 token 数量
 
         if self.log_stats:
             assert self.prefix_cache_stats is not None
@@ -232,11 +234,15 @@ class KVCacheManager:
         if num_new_tokens == 0:
             raise ValueError("num_new_tokens must be greater than 0")
 
+        # new_computed_block_list 表示本次调度中，命中的“新前缀缓存块”（即本次可以直接复用的、无需新分配的 block）
         if new_computed_blocks is not None:
             new_computed_block_list = new_computed_blocks.blocks
         else:
             new_computed_block_list = tuple(
                 [] for _ in range(len(self.kv_cache_config.kv_cache_groups)))
+            # 每个 group 对应一个 list
+            # 1个 group: ([],)
+            # 2个 group: ([], [])
 
         # Free the blocks that are skipped during the attention computation
         # (e.g., tokens outside the sliding window).
@@ -259,7 +265,8 @@ class KVCacheManager:
             request_id=request.request_id,
             num_tokens=num_tokens_need_slot,
             new_computed_blocks=new_computed_block_list,
-        )
+        )   # 会调用 single_type_managers 的 get_num_blocks_to_allocate 方法
+            # 最终调用 SingleTypeKVCacheManager.get_num_blocks_to_allocate
 
         if num_blocks_to_allocate > self.block_pool.get_num_free_blocks():
             # Cannot allocate new blocks
@@ -275,20 +282,27 @@ class KVCacheManager:
 
         # Append the new computed blocks to the request blocks until now to
         # avoid the case where the new blocks cannot be allocated.
+        # 会调用 single_type_managers 的 save_new_computed_blocks 方法
+        # 将新命中的 block 记录到 request 的 block 列表中
         self.coordinator.save_new_computed_blocks(request.request_id,
                                                   new_computed_block_list)
 
+        # 为 request 分配新的 block，使其拥有足够的 slot
         new_blocks = self.coordinator.allocate_new_blocks(
             request.request_id, num_tokens_need_slot)
 
         # P/D: delay caching blocks if we have to recv from
         # remote. Update state for locally cached blocks.
+        # 如果没有启动 cache —— 不进行缓存
+        # 如果 delay_cache_blocks = True, 说明 KV 块正在从其它 Worker 接收，此时不进行缓存
         if not self.enable_caching or delay_cache_blocks:
             return KVCacheBlocks(new_blocks)
 
         # Speculated tokens might be rejected in the future, so we does
         # not cache any speculated tokens. We only cache blocks with
         # generated (accepted) tokens.
+        # 对于已生成（accepted）的 token，调用 self.coordinator.cache_blocks，将 block 及其 hash 记录到缓存表中（用于前缀缓存命中）
+        # 注意：speculative token 不会被缓存
         self.coordinator.cache_blocks(
             request, self.req_to_block_hashes[request.request_id],
             num_computed_tokens + num_new_tokens - num_draft_tokens)

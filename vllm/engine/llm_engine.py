@@ -1270,12 +1270,10 @@ class LLMEngine:
                 "Pipeline parallelism is only supported through AsyncLLMEngine "
                 "as performance will be severely degraded otherwise.")
 
-        # For llm_engine, there is no pipeline parallel support, so the engine
-        # used is always 0.
+        # 对于 llm_engine，不支持流水线并行，因此使用的 virtual_engine 始终为 0。
         virtual_engine = 0
 
-        # These are cached outputs from previous iterations. None if on first
-        # iteration
+        # 这些是先前迭代的缓存输出。如果是第一次迭代，则为 None。
         cached_outputs = self.cached_scheduler_outputs[virtual_engine]
         seq_group_metadata_list = cached_outputs.seq_group_metadata_list
         scheduler_outputs = cached_outputs.scheduler_outputs
@@ -1283,18 +1281,16 @@ class LLMEngine:
 
         ctx = self.scheduler_contexts[virtual_engine]
 
-        # Clear outputs for each new scheduler iteration
+        # 为每个新的调度器迭代清除输出。
         ctx.request_outputs.clear()
 
-        # Skip the scheduler if there are any remaining steps in the seq groups.
-        # This ensures that the scheduler is only called again when the current
-        # batch has completed.
-        # The scheduler is also skipped if a single request caused the last
-        # engine step to fail, and the previous schedule needs to be rerun.
+        # 如果序列组中还有剩余步骤，则跳过调度器。
+        # 这确保只有在当前批次完成后，调度器才会被再次调用。
+        # 如果单个请求导致上一个引擎步骤失败，并且需要重新运行上一个调度，则也会跳过调度器。
         if not self._has_remaining_steps(
                 seq_group_metadata_list
         ) and not self._skip_scheduling_next_step:
-            # Schedule iteration
+            # 执行调度器！！！
             (seq_group_metadata_list, scheduler_outputs,
              allow_async_output_proc
              ) = self.scheduler[virtual_engine].schedule()
@@ -1304,8 +1300,8 @@ class LLMEngine:
 
             finished_requests_ids = self.scheduler[
                 virtual_engine].get_and_reset_finished_requests_ids()
-            # When n>1, elements in self.seq_id_to_seq_group should be deleted
-            # here, otherwise memory leaks.
+                
+            # 当 n>1 时，self.seq_id_to_seq_group 中的元素应在此处删除，否则会导致内存泄漏
             for finished_request_id in finished_requests_ids:
                 if finished_request_id in self.seq_id_to_seq_group:
                     del self.seq_id_to_seq_group[finished_request_id]
@@ -1329,10 +1325,9 @@ class LLMEngine:
 
         if not scheduler_outputs.is_empty():
 
-            # Check if we have a cached last_output from the previous iteration.
-            # For supporting PP this is probably the best way to pass the
-            # sampled_token_ids, as a separate broadcast over all the PP stages
-            # will cause one virtual engine's microbatch to block the pipeline.
+            # 检查是否有来自上一次迭代的缓存的 last_output。
+            # 为了支持流水线并行，这可能是传递 sampled_token_ids 的最佳方式，
+            # 因为在所有流水线并行阶段进行单独的广播将导致一个虚拟引擎的微批次阻塞整个流水线。
             last_sampled_token_ids = \
                 self._get_last_sampled_token_ids(virtual_engine)
 

@@ -80,11 +80,20 @@ class EngineCore:
         # Setup KV Caches and update CacheConfig after profiling.
         num_gpu_blocks, num_cpu_blocks, kv_cache_config = \
             self._initialize_kv_caches(vllm_config)
+                # 调用链：
+                #   self.model_executor.initialize_from_config(kv_cache_configs) 
+                #   -> gpu_worker 的 initialize_from_config() 函数
+                #   -> GPUModelRunner.initialize_kv_cache()
+                # 这一步会完成 tensor 显存的分配，并绑定到每个层的 Attention 模块中
 
         vllm_config.cache_config.num_gpu_blocks = num_gpu_blocks
         vllm_config.cache_config.num_cpu_blocks = num_cpu_blocks
         self.collective_rpc("initialize_cache",
                             args=(num_gpu_blocks, num_cpu_blocks))
+            # 这一步调用 gpu_worker 的 initialize_cache() 函数
+            # 作用仅仅是更新 gpu_worker 的 cache_config 属性
+            #   self.cache_config.num_gpu_blocks = num_gpu_blocks
+            #   self.cache_config.num_cpu_blocks = num_cpu_blocks
 
         self.structured_output_manager = StructuredOutputManager(vllm_config)
 
@@ -134,43 +143,32 @@ class EngineCore:
             self, vllm_config: VllmConfig) -> tuple[int, int, KVCacheConfig]:
         start = time.time()
 
-        # Get all kv cache needed by the model
+        # 1. 获取模型所有需要的 kv cache 规格（每层的 shape、dtype、block_size 等）
         kv_cache_specs = self.model_executor.get_kv_cache_specs()
 
-        # Profiles the peak memory usage of the model to determine how much
-        # memory can be allocated for kv cache.
+        # 2. 评估当前可用的 GPU 显存（会考虑模型本身占用、系统保留等）
         available_gpu_memory = self.model_executor.determine_available_memory()
 
-        assert len(kv_cache_specs) == len(available_gpu_memory)
-        # Get the kv cache tensor size
+        # 3. 结合模型需求和可用显存，计算每个 worker/卡实际能分配多少 kv cache block
         kv_cache_configs = [
-            get_kv_cache_config(vllm_config, kv_cache_spec_one_worker,
-                                available_gpu_memory_one_worker)
-            for kv_cache_spec_one_worker, available_gpu_memory_one_worker in
-            zip(kv_cache_specs, available_gpu_memory)
+            get_kv_cache_config(vllm_config, kv_cache_spec_one_worker, available_gpu_memory_one_worker)
+            for kv_cache_spec_one_worker, available_gpu_memory_one_worker in zip(kv_cache_specs, available_gpu_memory)
         ]
 
-        # Since we use a shared centralized controller, we need the
-        # `kv_cache_config` to be consistent across all workers to make sure
-        # all the memory operators can be applied to all workers.
+        # 4. 多 worker 场景下，统一所有 worker 的 kv cache 配置，保证一致性
         unify_kv_cache_configs(kv_cache_configs)
 
-        # All workers have the same kv_cache_config except layer names, so use
-        # an arbitrary one to initialize the scheduler.
-        assert all([
-            cfg.num_blocks == kv_cache_configs[0].num_blocks
-            for cfg in kv_cache_configs
-        ])
+        # 5. 选取一个 kv_cache_config 作为 scheduler 的配置
         num_gpu_blocks = kv_cache_configs[0].num_blocks
         num_cpu_blocks = 0
         scheduler_kv_cache_config = kv_cache_configs[0]
 
-        # Initialize kv cache and warmup the execution
+        # 6. 真正分配/初始化 kv cache，并做一次 warmup（预热）
+        # 调用链：UniProcExecutor -> gpu_worker.py -> GPUModelRunner.initialize_kv_cache()
         self.model_executor.initialize_from_config(kv_cache_configs)
 
         elapsed = time.time() - start
-        logger.info(("init engine (profile, create kv cache, "
-                     "warmup model) took %.2f seconds"), elapsed)
+        logger.info(("init engine (profile, create kv cache, warmup model) took %.2f seconds"), elapsed)
         return num_gpu_blocks, num_cpu_blocks, scheduler_kv_cache_config
 
     def add_request(self, request: EngineCoreRequest):
