@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 class SchedulerInterface(ABC):
 
     @abstractmethod
-    def schedule(self) -> "SchedulerOutput":
+    def  schedule(self) -> "SchedulerOutput":
         """Schedule the requests to process in this scheduling step.
 
         The scheduling decision is made at the iteration level. Each scheduling

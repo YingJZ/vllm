@@ -57,6 +57,9 @@ class BlockPool:
         # if there is already an identical block in the cache. This is because
         # we want to make sure the allocated block IDs won't change so that
         # block tables are append-only.
+        """block_hash -> {block_id -> block}
+        这是因为同一个 block_hash 可能对应多个 block_id
+        """
         self.cached_block_hash_to_block: dict[BlockHashWithGroupId, dict[
             int, KVCacheBlock]] = defaultdict(dict)
 

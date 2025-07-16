@@ -636,7 +636,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # NOTE(woosuk): We use torch.index_select instead of np.take here
         # because torch.index_select is much faster than np.take for large
         # tensors.
-        # 拷贝 token_ids 到输入张量 self.input_ids_cpu，为推理做准备
+        # 将 token_ids 从二维的 self.input_batch.token_ids_cpu_tensor 拷贝到
+        # 一维的 self.input_ids_cpu，为推理做准备
         torch.index_select(self.input_batch.token_ids_cpu_tensor.flatten(),
                            0,
                            torch.from_numpy(token_indices),
@@ -666,9 +667,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 block_offsets,
                 out=block_table.slot_mapping_np[:total_num_scheduled_tokens])
 
-        """上面这一段代码其实就完成了一个功能：计算 slot mapping
+        """上面这一段代码的主要功能：计算 slot mapping
            只是因为用 numpy 实现了并行计算，一次性计算出了所有 token 的 slot mapping，
            所以才显得比较复杂
+
+           PS: 顺便也计算了 positions_np，表示 每个 token 在各自序列中的实际位置（考虑已完成 token）
         """
 
         # 准备注意力计算需要用到的 起始位置 和 序列长度 信息
@@ -2507,11 +2510,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 intermediate_tensors=intermediate_tensors,
                 inputs_embeds=inputs_embeds,
             )
-            self.maybe_wait_for_kv_save()
+            self.maybe_wait_for_kv_save() # 模型计算和 KV cache 的保存是异步进行的，所以这里需要等待 KV cache 保存完成
             finished_sending, finished_recving = (
                 self.get_finished_kv_transfers(scheduler_output))
 
-        # 13. 处理辅助hidden states输出
+        # 13. hidden_states = model_output, 记录辅助hidden states输出(如果有)
         if self.use_aux_hidden_state_outputs:
             hidden_states, aux_hidden_states = model_output
         else:
@@ -2522,18 +2525,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         broadcast_pp_output = (
             self.parallel_config.distributed_executor_backend == "external_launcher"
             and len(get_pp_group().ranks) > 0
-        )
+        ) # 只有在分布式后端为 "external_launcher" 并且流水线分组有成员时，才需要广播
         if not get_pp_group().is_last_rank:
             if not broadcast_pp_output:
                 return hidden_states
             assert isinstance(hidden_states, IntermediateTensors)
             get_pp_group().send_tensor_dict(hidden_states.tensors, all_gather_group=get_tp_group())
             logits = None
-        else:
+        else: # 这个分支是流水线并行最后一个 rank 执行的
             if self.input_batch.pooling_params:
                 return self._pool(hidden_states, num_scheduled_tokens,
                                   num_scheduled_tokens_np, finished_sending,
                                   finished_recving)
+            """注意；没有启动流水线并行时，相当于直接跳转到这里，进行正常的 logits 计算"""
             sample_hidden_states = hidden_states[logits_indices]
             logits = self.model.compute_logits(sample_hidden_states, None)
         if broadcast_pp_output:

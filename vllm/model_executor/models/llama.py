@@ -102,8 +102,8 @@ class LlamaAttention(nn.Module):
         self,
         config: LlamaConfig,
         hidden_size: int,
-        num_heads: int,
-        num_kv_heads: int,
+        num_heads: int,     # query 头的数量
+        num_kv_heads: int,  # key 和 value 头的数量
         rope_theta: float = 10000,
         rope_scaling: Optional[dict[str, Any]] = None,
         max_position_embeddings: int = 8192,
@@ -117,18 +117,16 @@ class LlamaAttention(nn.Module):
         super().__init__()
         layer_idx = extract_layer_index(prefix)
         self.hidden_size = hidden_size
-        tp_size = get_tensor_model_parallel_world_size()
-        self.total_num_heads = num_heads
+        tp_size = get_tensor_model_parallel_world_size() # 获取张量并行大小（GPU 数量）
+        self.total_num_heads = num_heads # query 头的总数量
         assert self.total_num_heads % tp_size == 0
-        self.num_heads = self.total_num_heads // tp_size
-        self.total_num_kv_heads = num_kv_heads
+        self.num_heads = self.total_num_heads // tp_size # query 头在每个 GPU 上的数量
+        self.total_num_kv_heads = num_kv_heads # key 和 value 头的总数量
         if self.total_num_kv_heads >= tp_size:
-            # Number of KV heads is greater than TP size, so we partition
-            # the KV heads across multiple tensor parallel GPUs.
+            # KV 头数大于等于张量并行大小，跨 GPU 分区
             assert self.total_num_kv_heads % tp_size == 0
         else:
-            # Number of KV heads is less than TP size, so we replicate
-            # the KV heads across multiple tensor parallel GPUs.
+            # KV 头数小于张量并行大小，跨 GPU 复制
             assert tp_size % self.total_num_kv_heads == 0
         self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
         # MistralConfig has an optional head_dim introduced by Mistral-Nemo
@@ -333,6 +331,8 @@ class LlamaModel(nn.Module):
                       (lora_config.max_loras or 1)) if lora_config else 0
         self.vocab_size = config.vocab_size + lora_vocab
         self.org_vocab_size = config.vocab_size
+
+        # 如果当前 GPU 是第一个或最后一个，则需要创建词嵌入层
         if get_pp_group().is_first_rank or (config.tie_word_embeddings
                                             and get_pp_group().is_last_rank):
             self.embed_tokens = VocabParallelEmbedding(
@@ -343,6 +343,11 @@ class LlamaModel(nn.Module):
             )
         else:
             self.embed_tokens = PPMissingLayer()
+        
+        # 创建 Transformer 层
+        # 注意：这里会根据 pipeline 并行大小，将 Transformer 层分成多个部分，每个部分在不同的 GPU 上运行
+        #      self.layers 中只有 [self.start_layer, self.end_layer) 范围内的层在当前 GPU 上运行
+        #      其它范围的层在其它 GPU 上运行，类型为 PPMissingLayer
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
             lambda prefix: layer_type(config=config,
@@ -351,6 +356,8 @@ class LlamaModel(nn.Module):
                                       prefix=prefix),
             prefix=f"{prefix}.layers",
         )
+
+        # 最终归一化层
         if get_pp_group().is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
@@ -358,6 +365,7 @@ class LlamaModel(nn.Module):
 
         self.aux_hidden_state_layers: tuple[int] = tuple()
 
+        # 创建用于流水线并行的空中间张量工厂函数
         self.make_empty_intermediate_tensors = (
             make_empty_intermediate_tensors_factory(
                 ["hidden_states", "residual"], config.hidden_size))
@@ -369,7 +377,7 @@ class LlamaModel(nn.Module):
         self,
         input_ids: Optional[torch.Tensor],
         positions: torch.Tensor,
-        intermediate_tensors: Optional[IntermediateTensors],
+        intermediate_tensors: Optional[IntermediateTensors], 
         inputs_embeds: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, IntermediateTensors, tuple[torch.Tensor,
                                                         list[torch.Tensor]]]:
@@ -520,13 +528,14 @@ class LlamaForCausalLM(nn.Module, SupportsLoRA, SupportsPP):
 
         self.model = self._init_model(vllm_config=vllm_config,
                                       prefix=maybe_prefix(prefix, "model"),
-                                      layer_type=layer_type)
-
+                                      layer_type=layer_type) # 返回 LlamaModel 实例
+        
+        # 在最后一个 pipeline stage 创建语言模型头
         if get_pp_group().is_last_rank:
             self.unpadded_vocab_size = config.vocab_size
             if lora_config:
                 self.unpadded_vocab_size += lora_config.lora_extra_vocab_size
-            self.lm_head = ParallelLMHead(
+            self.lm_head = ParallelLMHead(  # 创建语言模型头 -> self.lm_head
                 self.unpadded_vocab_size,
                 config.hidden_size,
                 org_num_embeddings=config.vocab_size,
@@ -539,7 +548,7 @@ class LlamaForCausalLM(nn.Module, SupportsLoRA, SupportsPP):
                 quant_config=quant_config,
                 prefix=maybe_prefix(prefix, "lm_head"),
             )
-            if config.tie_word_embeddings:
+            if config.tie_word_embeddings:  # 是否启用权重绑定（输入嵌入层和输出投影层共享相同的权重矩阵）
                 self.lm_head = self.lm_head.tie_weights(
                     self.model.embed_tokens)
 

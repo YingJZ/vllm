@@ -202,7 +202,8 @@ class Scheduler(SchedulerInterface):
         # For logging.
         scheduled_timestamp = time.monotonic()
 
-        # First, schedule the RUNNING requests. 优先保证 RUNNING 请求的调度
+        """优先保证 RUNNING 请求的调度"""
+        # First, schedule the RUNNING requests. 
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
@@ -273,7 +274,7 @@ class Scheduler(SchedulerInterface):
                     else:
                         preempted_req = self.running.pop()
 
-                    self.kv_cache_manager.free(preempted_req)
+                    self.kv_cache_manager.free(preempted_req)   # 释放被抢占的请求占用的 KV 块【v1 版本的 vllm 没有实现 SWAP】
                     preempted_req.status = RequestStatus.PREEMPTED
                     preempted_req.num_computed_tokens = 0
                     if self.log_stats:
@@ -340,6 +341,7 @@ class Scheduler(SchedulerInterface):
         # skipped and put back at the head of the waiting queue later
         skipped_waiting_requests = create_request_queue(self.policy)
 
+        """在满足 RUNNING 请求调度后，再调度 WAITING 请求"""
         # Next, schedule the WAITING requests.
         if not preempted_reqs:
             while self.waiting and token_budget > 0:
@@ -397,7 +399,7 @@ class Scheduler(SchedulerInterface):
 
                     # Get externally-cached tokens if using a KVConnector.
                     if self.connector is not None:
-                        num_external_computed_tokens, load_kv_async = (
+                        num_external_computed_tokens, load_kv_async = (  # 如果有需要从远端复制的KV cache，load_kv_async 会被设为True
                             self.connector.get_num_new_matched_tokens(
                                 request, num_new_local_computed_tokens))
 
@@ -454,7 +456,7 @@ class Scheduler(SchedulerInterface):
 
                 new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
-                    num_new_tokens + num_external_computed_tokens,
+                    num_new_tokens + num_external_computed_tokens,  # 当 load_kv_async=True 时，num_new_tokens 会被设为 0 (L423). 此时当前函数只为要接受的外部 KV 块分配 slot.
                     num_new_local_computed_tokens,
                     new_computed_blocks,
                     num_lookahead_tokens=self.num_lookahead_tokens,
@@ -469,7 +471,7 @@ class Scheduler(SchedulerInterface):
                 # This information is used to determine if a load is
                 # needed for this request.
                 if self.connector is not None:
-                    self.connector.update_state_after_alloc(
+                    self.connector.update_state_after_alloc(    # 在 self.kv_cache_manager.allocate_slots 分配空间后，在 connector 中进行登记. 注意：这里不会开始传输！！！
                         request,
                         new_computed_blocks + new_blocks,
                         num_external_computed_tokens,
@@ -598,8 +600,8 @@ class Scheduler(SchedulerInterface):
             batch = KVEventBatch(ts=time.time(), events=events)
             self.kv_event_publisher.publish(batch)
 
-        # 1. 更新 request.num_computed_tokens
-        # 2. 清空 finished_req_ids
+        # 1. 更新 self.requests[req_id].num_computed_tokens += num_scheduled_token
+        # 2. 清空 self.finished_req_ids
         self._update_after_schedule(scheduler_output) 
         return scheduler_output
 
@@ -756,13 +758,13 @@ class Scheduler(SchedulerInterface):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
-        sampled_token_ids = model_runner_output.sampled_token_ids
-        spec_token_ids = model_runner_output.spec_token_ids
-        logprobs = model_runner_output.logprobs
-        prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
-        num_scheduled_tokens = scheduler_output.num_scheduled_tokens
-        pooler_outputs = model_runner_output.pooler_output
-        num_nans_in_logits = model_runner_output.num_nans_in_logits
+        sampled_token_ids = model_runner_output.sampled_token_ids  # 模型采样生成的token ID列表
+        spec_token_ids = model_runner_output.spec_token_ids  # 推测解码(speculative decoding)生成的token ID列表
+        logprobs = model_runner_output.logprobs  # 生成token的对数概率值
+        prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict  # 提示词(prompt)中各token的对数概率字典
+        num_scheduled_tokens = scheduler_output.num_scheduled_tokens  # 每个请求被调度的token数量
+        pooler_outputs = model_runner_output.pooler_output  # 模型的pooler层输出，用于句子级表示
+        num_nans_in_logits = model_runner_output.num_nans_in_logits  # logits中NaN值的数量，用于监测数值稳定性
 
         new_running: list[Request] = []
         outputs: dict[int, list[EngineCoreOutput]] = defaultdict(list)
@@ -779,7 +781,7 @@ class Scheduler(SchedulerInterface):
                 new_running.append(request)
                 continue
 
-            req_index = model_runner_output.req_id_to_index[req_id]
+            req_index = model_runner_output.req_id_to_index[req_id] # req_id(str) -> req在本轮中的index(int)
             generated_token_ids = sampled_token_ids[
                 req_index] if sampled_token_ids else []
 

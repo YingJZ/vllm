@@ -49,6 +49,7 @@ class BlockTable:
                                         dtype=torch.int64,
                                         device=self.device)
 
+    # 将 block_ids 添加到 row_idx 这一行
     def append_row(
         self,
         block_ids: list[int],

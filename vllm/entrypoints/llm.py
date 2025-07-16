@@ -501,6 +501,7 @@ class LLM:
         _validate_truncation_size(self.llm_engine.model_config.max_model_len,
                                   truncate_prompt_tokens, tokenization_kwargs)
 
+        """【重要】添加请求到请求队列"""
         self._validate_and_add_requests(
             prompts=parsed_prompts,
             params=sampling_params,
@@ -512,6 +513,7 @@ class LLM:
             priority=priority,
         )
 
+        """【重要】运行引擎"""
         outputs = self._run_engine(use_tqdm=use_tqdm)
         return self.engine_class.validate_outputs(outputs, RequestOutput)
 

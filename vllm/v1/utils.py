@@ -315,9 +315,10 @@ def bind_kv_cache(
         runner_kv_caches.append(kv_caches[layer_name])
 
     # Bind kv_caches to forward context
+    # 将 kv_cache 绑定到 Attention 层的 kv_cache 属性
     for layer_name, kv_cache in kv_caches.items():
         # NOTE: Use list because of v0 PP virtual engine.
-        forward_context[layer_name].kv_cache = [kv_cache]
+        forward_context[layer_name].kv_cache = [kv_cache]   
 
 
 def copy_slice(from_tensor: torch.Tensor, to_tensor: torch.Tensor,
