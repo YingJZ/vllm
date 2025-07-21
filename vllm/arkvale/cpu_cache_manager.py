@@ -1,0 +1,32 @@
+from collections import defaultdict
+from vllm.logger import init_logger
+from vllm.utils import cdiv
+from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
+
+logger = init_logger(__name__)
+
+class CPUCacheManager:
+    def __init__(self, num_cpu_blocks: int, block_size: int, enable_caching = False, enable_kv_cache_events = False, **kwargs):
+        self.num_cpu_blocks = num_cpu_blocks
+        self.block_size = block_size
+        self.enable_caching = enable_caching
+        self.enable_kv_cache_events = enable_kv_cache_events
+
+        self.block_pool = BlockPool(num_cpu_blocks, enable_caching, enable_kv_cache_events)
+        self.req_to_blocks: defaultdict[str,
+                                        list[KVCacheBlock]] = defaultdict(list)
+        self.num_cached_block: dict[str, int] = {}
+
+    def allocate_new_blocks(self, request_id: str, num_tokens: int) -> list[KVCacheBlock]:
+        """（如果有必要）这个函数为 request_id 分配新的 CPU KV 块，并返回这些新分配的块"""
+        req_blocks = self.req_to_blocks[request_id]
+        num_required_blocks = cdiv(num_tokens, self.block_size)
+        num_new_blocks = num_required_blocks - len(req_blocks)
+        if num_new_blocks <= 0:
+            return []
+        else:
+            new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+            req_blocks.extend(new_blocks)
+            return new_blocks
+    

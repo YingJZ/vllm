@@ -410,3 +410,13 @@ class KVCacheManager:
         """Creates a new KVCacheBlocks instance with no blocks."""
         return KVCacheBlocks(tuple([]
                                    for _ in range(self.num_kv_cache_groups)))
+
+    def prepare_for_decoding(self, request: Request, n_sink_pages: int, page_budgets: int) -> None:
+        """[TODO] 1. 释放 prefill 阶段占用的显存 (除了开头需要保留的 sink pages)   
+                  2. 为 decode 阶段需要需要占用的显存预分配足够的空间     
+                  
+           NOTE:  1. 共享块安全的实现; 
+                  2. 需要倒序释放块(为了 hash caching 的正确性)
+                  3. 在实现时，注意 KVCacheManager.req_to_block_hashes 和 SingleTypeKVCacheManager.req_to_block_hashes 的更新！
+        """
+        raise NotImplementedError("Not implemented")

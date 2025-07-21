@@ -1,0 +1,52 @@
+from vllm.logger import init_logger
+import threading
+import queue
+import torch
+
+logger = init_logger(__name__)
+
+class CopyTask:
+    def __init__(self, src_tensor, dst_tensor, numel=None):
+        self.src_tensor = src_tensor
+        self.dst_tensor = dst_tensor
+        self.numel = numel  # 可选，拷贝元素数
+
+class CopyWorker:
+    def __init__(self, max_queue_size=1024):
+        self.task_queue = queue.Queue(maxsize=max_queue_size)
+        self._stop_event = threading.Event()
+        self.thread = threading.Thread(target=self._worker, daemon=True)
+        self.thread.start()
+
+    def put_task(self, src_tensor, dst_tensor, numel=None):
+        """
+        添加一个拷贝任务到队列。
+        src_tensor: GPU tensor
+        dst_tensor: CPU tensor（建议 pinned memory）
+        numel: 拷贝元素数（可选，默认全部）
+        """
+        task = CopyTask(src_tensor, dst_tensor, numel)
+        self.task_queue.put(task)
+
+    def stop(self):
+        self._stop_event.set()
+        self.task_queue.put(None)  # 唤醒线程退出
+        self.thread.join()
+
+    def _worker(self):
+        while not self._stop_event.is_set():
+            task = self.task_queue.get()
+            if task is None:
+                break
+            try:
+                src = task.src_tensor
+                dst = task.dst_tensor
+                if task.numel is not None:
+                    # 只拷贝部分
+                    dst[:task.numel].copy_(src[:task.numel].to("cpu", non_blocking=True))
+                else:
+                    dst.copy_(src.to("cpu", non_blocking=True))
+            except Exception as e:
+                logger.error(f"KV拷贝任务失败: {e}")
+            finally:
+                self.task_queue.task_done()

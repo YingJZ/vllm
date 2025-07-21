@@ -1,0 +1,34 @@
+from vllm.logger import init_logger
+from vllm.arkvale.cpu_block import CPUBlock, FreeCPUBlockQueue
+
+logger = init_logger(__name__)
+
+
+class CPUBlockPool:
+    def __init__(self, num_cpu_blocks: int):
+        self.num_cpu_blocks = num_cpu_blocks
+        self.blocks: list[CPUBlock] = [CPUBlock(idx) for idx in range(num_cpu_blocks)]
+        self.free_block_queue = FreeCPUBlockQueue(self.blocks)
+
+    def get_new_blocks(self, num_blocks: int) -> list[CPUBlock]:
+        """
+        [ArkVale] 获取 num_blocks 个新的 CPUBlock
+        """
+        if num_blocks > self.free_block_queue.num_free_blocks:
+            raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
+        
+        ret: list[CPUBlock] = []
+        idx = 0
+        while idx < num_blocks:
+            curr_block = self.free_block_queue.popleft()
+
+            # If the block is cached, evict it.
+            # if self.enable_caching:
+            #     self._maybe_evict_cached_block(curr_block)
+
+            ret.append(curr_block)
+            idx += 1
+        
+        return ret
+    
+    def 
