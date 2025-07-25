@@ -491,6 +491,7 @@ class FlashAttentionImpl(AttentionImpl):
             # and value[:num_actual_tokens] because the reshape_and_cache_flash
             # op uses the slot_mapping's shape to determine the number of
             # actual tokens.
+            """保存 kv cache"""
             reshape_and_cache_flash(
                 key,
                 value,

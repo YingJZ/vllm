@@ -50,6 +50,7 @@ class Request:
             time.time()
 
         self.status = RequestStatus.WAITING
+        self.first_arkvale_decoding = False  # [ArkVale] 是否第一次进入 arkvale 解码阶段 (为 True 时需要同步 req 分配的 GPU block ids)
         if sampling_params and sampling_params.guided_decoding is not None:
             self.status = RequestStatus.WAITING_FOR_FSM
         self.events: list[EngineCoreEvent] = []
@@ -78,7 +79,7 @@ class Request:
         self._output_token_ids: list[int] = []
         self._all_token_ids: list[int] = self.prompt_token_ids.copy()   # prompt + 已生成 output
         self.spec_token_ids: list[int] = []                          # speculative decoding 生成的 draft token
-        self.num_computed_tokens = 0
+        self.num_computed_tokens = 0                                 # 被当成 KV 计算过的 token 数
         self.cache_salt: Optional[str] = cache_salt
 
         # Multi-modal related
@@ -195,7 +196,9 @@ class RequestStatus(enum.IntEnum):
     WAITING = enum.auto()
     WAITING_FOR_FSM = enum.auto()
     WAITING_FOR_REMOTE_KVS = enum.auto()
-    RUNNING = enum.auto()
+    RUNNING = enum.auto()                   # prefill stage
+    RUNNING_WAITING_FOR_SWAP = enum.auto()  # swap out all the kv cache generated during prefilling
+    RUNNING_ARKVALE_DECODING = enum.auto()          # decoding stage using arkvale
     PREEMPTED = enum.auto()
     # Note: anything after PREEMPTED will be considered
     # as a finished status.

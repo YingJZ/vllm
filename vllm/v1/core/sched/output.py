@@ -155,3 +155,9 @@ class SchedulerOutput:
 
     # KV Cache Connector metadata.
     kv_connector_metadata: Optional[KVConnectorMetadata] = None
+
+    # [ArkVale] 记录本轮调度中，哪些 GPU 块需要复制到 CPU 块
+    # 结构：req_id -> [(GPU block id, CPU block id), ...]
+    reqs_to_swap_out: Optional[dict[str, list[tuple[int, int]]]] = None
+
+    reqs_to_swap_out_metadata: Optional[CachedRequestData] = None

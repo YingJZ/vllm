@@ -22,7 +22,7 @@ from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.platforms import _Backend, current_platform
 from vllm.utils import direct_register_custom_op
 from vllm.v1.attention.backends.utils import validate_kv_sharing_target
-
+from vllm.arkvale.config import ArkValeConfig
 
 class Attention(nn.Module):
     """Attention layer.
@@ -178,6 +178,13 @@ class Attention(nn.Module):
             torch.tensor([]) for _ in range(get_current_vllm_config(
             ).parallel_config.pipeline_parallel_size)
         ]
+
+        # [Arkvale] 这里的所有信息都只包含当前层
+        self.kv_cache_cpu = None
+        self.layer_tables = None
+        self.digest = None
+        self.arkvale_config = ArkValeConfig()
+        self.block_size = block_size
 
         self.q_range = torch.tensor(envs.Q_SCALE_CONSTANT, dtype=torch.float32)
         self.k_range = torch.tensor(envs.K_SCALE_CONSTANT, dtype=torch.float32)
@@ -433,6 +440,75 @@ direct_register_custom_op(
 )
 
 
+def calculate_arkvale_scores(query: torch.Tensor, digest: torch.Tensor) -> torch.Tensor:
+    """计算每个 digest 的分数    
+    会对所有 query 和所有 head 取平均
+    """
+    b_max = digest[0]   # [num_blocks, num_kv_heads, head_size]
+    b_min = digest[1]
+
+    q = query.unsqueeze(1)   # [num_queries, 1, num_kv_heads, head_size]
+    b_max = b_max.unsqueeze(0)   # [1, num_blocks, num_kv_heads, head_size]
+    b_min = b_min.unsqueeze(0)
+
+    prod_max = q * b_max   # [num_queries, num_blocks, num_kv_heads, head_size]
+    prod_min = q * b_min
+
+    head_scores = torch.max(prod_max, prod_min).sum(dim=-1)  # [num_queries, num_blocks, num_kv_heads]
+
+    final_scores = head_scores.mean(dim=-1)  # [num_queries, num_blocks]
+    return final_scores
+
+
+def calculate_middle_indices(seq_len: int, block_size: int) -> (int, int):
+    # TODO: 根据 seq_len 计算 self.digest 中哪些块不是 sink pages 或 win pages
+    raise NotImplementedError
+
+def swap_in_page(cls: Any, cpu_block_id: int, gpu_block_id: int) -> None:
+    assert cls.kv_cache_cpu is not None, "CPU KV cache is not initialized"
+    cls.kv_cache[:, gpu_block_id].copy_(cls.kv_cache_cpu[:, cpu_block_id], non_blocking=True)
+
+def swap_arkvale_pages(cls: Any, attn_metadata: Any, arkvale_scores: torch.Tensor, topk: int) -> None:
+    """swap in/out arkvale pages according to importance scores
+    NOTE: 如果需要访问 attn_metadata 中非 arkvale 开头的部分，需要注意与其他修改(如对 builder 的修改)的兼容性！
+    """
+    req_ids = attn_metadata.arkvale_req_ids
+    seq_lens = attn_metadata.arkvale_req_lens
+    req_block_ids = attn_metadata.arkvale_req_block_ids
+    req_cpu_block_ids = attn_metadata.arkvale_req_cpu_block_ids
+    assert len(req_ids) == len(arkvale_scores)
+
+    for req_id, req_len, arkvale_score, req_block_id, req_cpu_block_id in zip(req_ids, seq_lens, arkvale_scores, req_block_ids, req_cpu_block_ids):
+        layer_table = cls.layer_tables[req_id]
+        assert layer_table is not None, f"Layer table for request {req_id} is None"
+        assert cls.kv_cache_cpu is not None, "CPU KV cache is not initialized"
+
+        start_idx, end_idx = calculate_middle_indices(req_len, cls.block_size)
+        assert start_idx < end_idx, f"Invalid indices: start_idx={start_idx}, end_idx={end_idx}"
+
+        middle_scores = arkvale_score[start_idx:end_idx]
+        k = min(topk, end_idx - start_idx)
+        _, top_indices_relative = torch.topk(middle_scores, k, largest=True)
+        top_indices = top_indices_relative + start_idx
+
+        swap_in_page_indices = top_indices.cpu().numpy().tolist()
+        swap_out_indices = []
+
+        for i in range(start_idx, end_idx):
+            if layer_table[i] not in swap_in_page_indices:
+                swap_out_indices.append(i)
+            else: 
+                swap_in_page_indices.remove(layer_table[i])
+
+        assert len(swap_in_page_indices) <= len(swap_out_indices), f"{len(swap_in_page_indices)} pages to swap in, {len(swap_out_indices)} pages to swap out"
+        for ind, swap_in_page_ind in zip(swap_out_indices, swap_in_page_indices):
+            # 将 swap_in_page 的内容写入到 GPU KV cache 中
+            # NOTE: 之前所有 block 相关的下标均为每个序列单独的 0, 1, 2 ...。这里需要根据每个序列的块表 block_ids 来将下标转化为全局 block id
+            swap_in_page(cls, cpu_block_id=req_cpu_block_id[swap_in_page_ind], gpu_block_id=req_block_id[ind])
+            # 更新 layer_table
+            layer_table[ind] = swap_in_page_ind
+
+
 def unified_attention_with_output(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -448,6 +524,24 @@ def unified_attention_with_output(
         attn_metadata = attn_metadata[layer_name]
     self = forward_context.no_compile_layers[layer_name]
     kv_cache = self.kv_cache[forward_context.virtual_engine]
+
+    # [Arkvale] 核心逻辑
+    if attn_metadata.arkvale_decode_tokens is not None:
+        assert self.kv_cache_cpu is not None and self.layer_table is not None and self.digest is not None
+        assert len(attn_metadata.arkvale_decode_tokens) == len(attn_metadata.arkvale_req_ids)
+        topk = self.arkvale_config.page_budget - self.arkvale_config.n_sink_pages - self.arkvale_config.n_win_pages - 1
+        assert topk >= 0, f"topk ({topk}) must be >= 0"
+
+        arkvale_query = query[attn_metadata.arkvale_decode_tokens]  # 获取处于 arkvale decode 阶段的 query
+        arkvale_scores = calculate_arkvale_scores(arkvale_query, self.digest)  # 计算每个 query 在各个块上的重要性得分 [num_queries, num_blocks] TODO: NOTE: win pages 中的最后一块可能不在 digest 中
+        
+        # topk_scores, topk_indices = torch.topk(arkvale_scores, topk, dim=1, sorted=False)  # 取重要性得分最大的 k 块  TODO: NOTE: 需要忽略 sink pages 和 win pages
+        # topk_indices = topk_indices.cpu()   # [num_queries, topk]
+        swap_arkvale_pages(self, attn_metadata, arkvale_scores, topk)
+
+        # TODO: 篡改 AttentionMetadata
+        # NOTE: 在这里修改，OR 改写 FlashAttentionMetadataBuilder，但是注意是上面的 Arkvale 部分可能会用到 metadata（目前不会）
+
     self.impl.forward(self,
                       query,
                       key,
