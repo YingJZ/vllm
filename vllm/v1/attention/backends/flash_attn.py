@@ -11,7 +11,6 @@ from vllm import _custom_ops as ops
 from vllm.attention.backends.abstract import (AttentionBackend, AttentionImpl,
                                               AttentionMetadata, AttentionType,
                                               is_quantized_kv_cache)
-from vllm.attention.layer import Attention
 from vllm.attention.ops.merge_attn_states import merge_attn_states
 from vllm.attention.utils.fa_utils import (flash_attn_supports_fp8,
                                            get_flash_attn_version,
@@ -119,6 +118,14 @@ class FlashAttentionMetadata:
     prefix_scheduler_metadata: Optional[torch.Tensor] = None
     max_num_splits: int = 0
 
+    # [Arkvale]
+    arkvale_decode_tokens: Optional[torch.Tensor] = None    # 一维，是一个 mask，表示哪些 token 处于 arkvale decode 阶段
+    # NOTE: 这些信息的顺序是 req 在 input_batch 中的顺序！！！
+    arkvale_req_ids: Optional[list[str]] = None          # 一维，表示每个 token 对应的 req id
+    arkvale_req_lens: Optional[list[int]] = None         # 一维，表示每个 req 的序列总长度
+    arkvale_req_block_ids: Optional[torch.Tensor] = None    # 二维, 每个 req 对应一个一维张量, 表示该 req 的 block id 列表
+    arkvale_req_cpu_block_ids: Optional[dict[str, list[int]]] = None
+
     # for local attention
     @dataclass
     class LocalAttentionMetadata:
@@ -135,6 +142,8 @@ class FlashAttentionMetadata:
 def _get_sliding_window_configs(
         vllm_config: VllmConfig) -> set[Optional[tuple[int, int]]]:
     """Get the set of all sliding window configs used in the model."""
+    from vllm.attention.layer import Attention
+    
     sliding_window_configs: set[Optional[tuple[int, int]]] = set()
     layers = get_layers_from_vllm_config(vllm_config, Attention)
     for layer in layers.values():

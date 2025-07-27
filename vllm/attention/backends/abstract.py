@@ -121,13 +121,6 @@ class AttentionMetadata:
     # in block 0, and 1st slot in block 1, respectively.
     slot_mapping: torch.Tensor
 
-    # [Arkvale]
-    arkvale_decode_tokens: Optional[torch.Tensor] = None
-    arkvale_req_ids: Optional[torch.Tensor] = None
-    arkvale_req_lens: Optional[torch.Tensor] = None
-    arkvale_req_block_ids: Optional[torch.Tensor] = None
-    arkvale_req_cpu_block_ids: Optional[torch.Tensor] = None
-
     # The index maps that relate multi-modal embeddings to the corresponding
     # placeholders.
     #

@@ -44,7 +44,7 @@ class CachedRequestState:
 
     lora_request: Optional[LoRARequest] = None
 
-    cpu_block_ids: Optional[tuple[list[int], ...]] = None # [ArkVale] 记录了每个请求的 KV 块在 CPU 内存中的位置
+    # 废弃 cpu_block_ids: Optional[tuple[list[int], ...]] = None # [ArkVale] 记录了每个请求的 KV 块在 CPU 内存中的位置
     arkvale_decoding: Optional[bool] = None
 
     def __post_init__(self):
