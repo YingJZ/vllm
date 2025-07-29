@@ -35,7 +35,7 @@ class CachedRequestState:
     pooling_params: Optional[PoolingParams]
     generator: Optional[torch.Generator]
 
-    block_ids: tuple[list[int], ...]
+    block_ids: tuple[list[int], ...] # 记录了每个请求的 KV 块在 GPU 显存中的位置
     num_computed_tokens: int
     output_token_ids: list[int]
 
@@ -43,6 +43,9 @@ class CachedRequestState:
     mrope_position_delta: Optional[int] = None
 
     lora_request: Optional[LoRARequest] = None
+
+    cpu_block_ids: Optional[list[int]] = None # [ArkVale] 记录了每个请求的 KV 块在 CPU 内存中的位置
+    arkvale_decoding: Optional[bool] = None
 
     def __post_init__(self):
         self.num_prompt_tokens = len(self.prompt_token_ids)

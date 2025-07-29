@@ -111,6 +111,9 @@ class ModelRunnerOutput:
     # req_id -> num_nans_in_logits
     num_nans_in_logits: Optional[dict[str, int]] = None
 
+    # [ArkVale] 记录本轮调度中，哪些 req 的 GPU 块已经复制到 CPU 块
+    swap_finished: Optional[dict[str, bool]] = None
+
 
 EMPTY_MODEL_RUNNER_OUTPUT = ModelRunnerOutput(req_ids=[],
                                               req_id_to_index={},

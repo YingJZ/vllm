@@ -9,6 +9,8 @@ from collections import defaultdict
 from collections.abc import Iterable
 from typing import Any, Optional, Union
 
+from vllm.arkvale.config import ArkValeConfig
+from vllm.arkvale.cpu_cache_manager import CPUCacheManager
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import EventPublisherFactory, KVEventBatch
 from vllm.distributed.kv_transfer.kv_connector.factory import (
@@ -17,6 +19,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import (KVConnectorBase_V1,
                                                           KVConnectorRole)
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.encoder_cache_manager import (EncoderCacheManager,
                                                 compute_encoder_budget)
 from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -162,6 +165,20 @@ class Scheduler(SchedulerInterface):
         )
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
 
+        # [ArkVale] 创建 CPU block pool
+        self.cpu_cache_manager = CPUCacheManager(
+            num_cpu_blocks=num_gpu_blocks * 2,  # [TODO] 设置 CPU block 数量的精确值
+            block_size=self.block_size,
+            enable_caching=bool(self.cache_config.enable_prefix_caching),
+            enable_kv_cache_events=self.enable_kv_cache_events
+        )
+
+        # [ArkVale] 设置默认配置  [HACK] 暂时写死了
+        arkvale_config = ArkValeConfig()
+        self.page_budgets = arkvale_config.page_budget
+        self.n_sink_pages = arkvale_config.n_sink_pages
+        self.n_win_pages = arkvale_config.n_win_pages
+
     def schedule(self) -> SchedulerOutput:
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
@@ -202,11 +219,43 @@ class Scheduler(SchedulerInterface):
         # For logging.
         scheduled_timestamp = time.monotonic()
 
+        # [ArkVale] 记录本轮调度中，哪些请求需要进行 SWAP
+        requests_to_swap: list[Request] = []
+
+        # [ArkVale] 记录本轮调度中，哪些 ArkVale Decoding 请求需要分配新的 CPU block
+        # 格式: req_id -> block_id(int)
+        arkvale_req_new_blocks: list[tuple[str, int]] = []
+
+        # [ArkVale] 记录需要同步 block ids 的 req (发生在第一次进入 arkvale 解码阶段时)
+        # reqs_to_update_block_ids: list[tuple[str, tuple[list[int], ...]]] = []
+        # NOTE: 似乎实际并不需要，GPUModelRunner 中，resumed 的请求本身就会覆盖之前的 block_ids 信息
+
         """优先保证 RUNNING 请求的调度"""
         # First, schedule the RUNNING requests. 
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
+
+            if request.status == RequestStatus.RUNNING_WAITING_FOR_SWAP:
+                # [DONE] 记得在 Scheduler.update_from_output 中将 RUNNING_WAITING_FOR_SWAP 请求恢复为 RUNNING
+                # 如果当前请求的 status 为 RUNNING_WAITING_FOR_SWAP，说明其还没有准备好进行 Decode 
+                req_index += 1
+                continue
+
+            # [ArkVale] 进入 ArkVale 解码阶段的条件：
+            # 1. prefill 已完成； 2. 当前请求使用的 block 数量 > page_budgets
+            if request.status == RequestStatus.RUNNING and \
+                request.num_computed_tokens >= request.num_prompt_tokens and \
+                request.num_computed_tokens > self.page_budgets * self.block_size:
+                # [TOCHECK] 
+                # 1. 计算当前 req 所有 KV 块的 digest (储存在显存中) <-- 似乎要在 Worker 中完成
+                # 2. (异步地)将当前 req 所有 KV 块复制到 CPU 内存中  <-- 似乎要在 Worker 中完成
+                # 3. 将当前 req 的 status 改为 RUNNING_WAITING_FOR_SWAP √
+                requests_to_swap.append(request)
+                request.status = RequestStatus.RUNNING_WAITING_FOR_SWAP
+                req_index += 1
+                logger.debug(f"request {request.request_id} entered ArkVale swapping phase.")
+                continue
 
             # 本轮调度所需要的 token 数量 (这个式子同时适用于 prefill 和 decode 阶段)
             num_new_tokens = (request.num_tokens_with_spec -
@@ -254,7 +303,39 @@ class Scheduler(SchedulerInterface):
                 num_new_tokens + request.num_computed_tokens -
                 request.num_tokens, 0)
 
-            # 为 request 分配新的 block，使其拥有足够的 slot
+            # [ArkVale] 如果当前请求的 status 为 RUNNING_ARKVALE_DECODING，说明其正在进行 arkvale 解码
+            # 此时不需要分配新的 GPU block, 但是当一个块写满时，需要分配一个新的 CPU block
+            assert request.status == RequestStatus.RUNNING or \
+                request.status == RequestStatus.RUNNING_ARKVALE_DECODING, (
+                f"Unexpected request status: {request.status}. "
+            )
+            if request.status == RequestStatus.RUNNING_ARKVALE_DECODING:
+                if request.first_arkvale_decoding:
+                    scheduled_resumed_reqs.append(request)
+                    # 如果是第一次进入 arkvale 解码阶段，则需要同步 request 分配的 GPU block ids
+                    gpu_block_ids = self.kv_cache_manager.get_block_ids(request.request_id)
+                    req_to_new_block_ids[request.request_id] = gpu_block_ids
+                    logger.debug(f"request {request.request_id} first arkvale decoding, gpu_block_ids = {gpu_block_ids}")
+                else:
+                    scheduled_running_reqs.append(request)
+                    req_to_new_block_ids[request.request_id] = ([],)
+                    if request.num_computed_tokens % self.block_size == 0:
+                        # 当一个块写满时，需要分配一个新的 CPU block
+                        new_cpu_block_id = self.cpu_cache_manager.allocate_new_blocks(request.request_id, request.num_computed_tokens + num_new_tokens)
+                        assert len(new_cpu_block_id) == 1, f"new_cpu_block_id = {new_cpu_block_id}, which is not expected."
+                        arkvale_req_new_blocks.append((request.request_id, new_cpu_block_id[0].block_id))
+                
+                if request.use_structured_output:
+                    structured_output_request_ids[request.request_id] = req_index
+
+                num_scheduled_tokens[request.request_id] = num_new_tokens
+                token_budget -= num_new_tokens
+                req_index += 1
+
+                request.first_arkvale_decoding = False
+                continue
+        
+            # 如果当前请求的 status 为 RUNNING，则需要为 request 分配新的 block，使其拥有足够的 slot
             # 如果分配失败，则会不断抢占一个低优先级的请求，直到分配成功为止
             while True:
                 new_blocks = self.kv_cache_manager.allocate_slots(
@@ -265,14 +346,38 @@ class Scheduler(SchedulerInterface):
                 if new_blocks is None:
                     # The request cannot be scheduled.
                     # Preempt the lowest-priority request.
+                    """尝试抢占低优先级的 req 的资源，但是注意，
+                    RUNNING_WAITING_FOR_SWAP 状态的请求不能被抢占，
+                    NOTE: RUNNING_DECODING 状态的请求暂时?也不能被抢占
+                    """
                     if self.policy == SchedulingPolicy.PRIORITY:
+                        preempted_running_reqs = [
+                            r for r in self.running 
+                            if r.status != RequestStatus.RUNNING_WAITING_FOR_SWAP and \
+                               r.status != RequestStatus.RUNNING_ARKVALE_DECODING
+                        ]
+                        assert preempted_running_reqs, (
+                            "No running req (except RUNNING_WAITING_FOR_SWAP) to preempt. "
+                            "This should not happen, because the current request should be"
+                            "in RUNNING state."
+                        )
                         preempted_req = max(
-                            self.running,
+                            preempted_running_reqs,
                             key=lambda r: (r.priority, r.arrival_time),
                         )
                         self.running.remove(preempted_req)
+                        preempted_req_index = self.running.index(preempted_req)
                     else:
-                        preempted_req = self.running.pop()
+                        preempted_req_index = len(self.running) - 1
+                        while (preempted_req_index > req_index and 
+                               self.running[preempted_req_index].status == RequestStatus.RUNNING_WAITING_FOR_SWAP or \
+                               self.running[preempted_req_index].status == RequestStatus.RUNNING_ARKVALE_DECODING):
+                            preempted_req_index -= 1
+                        preempted_req = self.running.pop(preempted_req_index)
+
+                    if preempted_req_index < req_index:
+                        req_index -= 1
+                    assert req_index == self.running.index(request)
 
                     self.kv_cache_manager.free(preempted_req)   # 释放被抢占的请求占用的 KV 块【v1 版本的 vllm 没有实现 SWAP】
                     preempted_req.status = RequestStatus.PREEMPTED
@@ -341,7 +446,7 @@ class Scheduler(SchedulerInterface):
         # skipped and put back at the head of the waiting queue later
         skipped_waiting_requests = create_request_queue(self.policy)
 
-        """在满足 RUNNING 请求调度后，再调度 WAITING 请求"""
+        """在满足 RUNNING 请求调度后，再调度 WAITING 请求(其中包含了 PREEMPTED 请求)"""
         # Next, schedule the WAITING requests.
         if not preempted_reqs:
             while self.waiting and token_budget > 0:
@@ -543,10 +648,12 @@ class Scheduler(SchedulerInterface):
         num_common_prefix_blocks = [0] * len(
             self.kv_cache_config.kv_cache_groups)
         if self.running:
-            any_request = self.running[0]
-            num_common_prefix_blocks = (
-                self.kv_cache_manager.get_num_common_prefix_blocks(
-                    any_request, len(self.running)))
+            for req in self.running:
+                if req.status == RequestStatus.RUNNING:
+                    num_common_prefix_blocks = (
+                        self.kv_cache_manager.get_num_common_prefix_blocks(req, len(self.running))
+                    )
+                    break
         
         # 生成结构化输出请求的语法掩码
         grammar_bitmask = self.structured_output_manager.grammar_bitmask(
@@ -569,6 +676,13 @@ class Scheduler(SchedulerInterface):
             scheduled_spec_decode_tokens,
             req_to_new_block_ids,
         )
+        # [ArkVale] 构造本轮需要 SWAP 的 GPU 块的映射关系
+        # 结构：req_id -> [(GPU block id, CPU block id), ...]
+        reqs_to_swap_out = self._make_reqs_to_swap_out(requests_to_swap)
+        # 本轮需要 swap 的请求的元信息(主要是 num_computed_tokens) 仍然需要同步！
+        # 类型可以复用 CachedRequestData
+        reqs_to_swap_out_metadata = self._make_reqs_to_swap_out_metadata(requests_to_swap)
+
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
             scheduled_cached_reqs=cached_reqs_data,
@@ -585,7 +699,17 @@ class Scheduler(SchedulerInterface):
             free_encoder_input_ids=self.encoder_cache_manager.get_freed_ids(),
             structured_output_request_ids=structured_output_request_ids,
             grammar_bitmask=grammar_bitmask,
+            reqs_to_swap_out=reqs_to_swap_out,  # [ArkVale] 记录本轮调度中，哪些 GPU 块需要移动到 CPU 块
+            reqs_to_swap_out_metadata=reqs_to_swap_out_metadata,
+            arkvale_req_new_blocks=arkvale_req_new_blocks,
         )
+
+        # new_req_ids = [req_data.req_id for req_data in new_reqs_data]
+        # cached_req_ids = cached_reqs_data.req_ids
+        # num_blocks = {}
+        # for req in self.running:
+        #     num_blocks[req.request_id] = (req.num_computed_tokens, len(self.kv_cache_manager.get_block_ids(req.request_id)[0]))
+        # logger.debug(f"Scheduled Output: new_reqs [{new_req_ids}], cached_reqs [{cached_req_ids}], num_blocks [{num_blocks}]")
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store
@@ -604,6 +728,43 @@ class Scheduler(SchedulerInterface):
         # 2. 清空 self.finished_req_ids
         self._update_after_schedule(scheduler_output) 
         return scheduler_output
+
+    def _make_reqs_to_swap_out_metadata(self, requests_to_swap: list[Request]) -> CachedRequestData:
+        req_ids: list[str] = []
+        num_computed_tokens: list[int] = []
+        for req in requests_to_swap:
+            req_ids.append(req.request_id)
+            num_computed_tokens.append(req.num_computed_tokens)
+
+        return CachedRequestData(
+            req_ids=req_ids,
+            resumed_from_preemption=[False] * len(req_ids),  # 这个信息不会用到
+            new_token_ids=[],  # 这个信息不会用到
+            new_block_ids=[],  # 这个信息不会用到
+            num_computed_tokens=num_computed_tokens,
+        )
+
+    def _make_reqs_to_swap_out(self, requests_to_swap: list[Request]) -> dict[str, list[tuple[int, int]]]:
+        """
+        构造本轮需要 SWAP 的 GPU 块的映射关系
+        结构：req_id -> [(GPU block id, CPU block id), ...]
+        """
+        reqs_to_swap_out = dict()
+        for req in requests_to_swap:
+            reqs_to_swap_out[req.request_id] = []
+            block_ids = self.kv_cache_manager.get_block_ids(req.request_id)[0]
+            cpu_blocks = self.cpu_cache_manager.allocate_new_blocks(  # 分配 CPU block
+                request_id = req.request_id,
+                num_tokens = req.num_computed_tokens,
+            )
+            cpu_block_ids = [block.block_id for block in cpu_blocks]  # 取出 CPU block id
+            assert len(block_ids) == len(cpu_block_ids) and req.num_computed_tokens % self.block_size == 0 or \
+                len(block_ids) == len(cpu_block_ids) + 1 and req.num_computed_tokens % self.block_size != 0, (
+                    f"Mismatch in block IDs length: {len(block_ids)} vs {len(cpu_block_ids)} when num_computed_tokens={req.num_computed_tokens}"
+                )
+            for block_id, cpu_block_id in zip(block_ids, cpu_block_ids): # 这里 block_ids 可能比 cpu_block_ids 多 1 个
+                reqs_to_swap_out[req.request_id].append((block_id, cpu_block_id))
+        return reqs_to_swap_out
 
     def _update_after_schedule(
         self,
@@ -757,7 +918,7 @@ class Scheduler(SchedulerInterface):
         self,
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
-    ) -> dict[int, EngineCoreOutputs]:
+        ) -> dict[int, EngineCoreOutputs]:
         sampled_token_ids = model_runner_output.sampled_token_ids  # 模型采样生成的token ID列表
         spec_token_ids = model_runner_output.spec_token_ids  # 推测解码(speculative decoding)生成的token ID列表
         logprobs = model_runner_output.logprobs  # 生成token的对数概率值
@@ -893,6 +1054,19 @@ class Scheduler(SchedulerInterface):
 
         # KV Connector: update state for finished KV Transfers.
         self._update_from_kv_xfer_finished(model_runner_output)
+
+        # [ArkVale] 如果一个 req 的所有 block 均已复制完成，则将该 req 的状态从 RUNNING_WAITING_FOR_SWAP 改为 RUNNING
+        if model_runner_output.swap_finished is not None:
+            for req in self.running:
+                if req.status == RequestStatus.RUNNING_WAITING_FOR_SWAP:
+                    if model_runner_output.swap_finished.get(req.request_id, False):
+                        req.status = RequestStatus.RUNNING_ARKVALE_DECODING
+                        # [TODO] 
+                        # 1. 释放 prefill 阶段占用的显存 (除了 sink pages 和 win pages!)
+                        # 2. 为 decode 阶段需要需要占用的显存预分配足够的空间
+                        # NOTE: 要符合 GPUModelRunner._init_layer_table 中对 layer_table 的定义！
+                        self.kv_cache_manager.prepare_for_decoding(req, self.page_budgets, self.n_sink_pages, self.n_win_pages)
+                        req.first_arkvale_decoding = True
 
         # Create EngineCoreOutputs for all clients that have requests with
         # outputs in this step.

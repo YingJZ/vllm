@@ -1,3 +1,6 @@
+mycode/
+vllm/arkvale/*.bak
+
 # ckpts
 ckpts/
 
