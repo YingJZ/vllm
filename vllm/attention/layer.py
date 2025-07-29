@@ -466,21 +466,20 @@ def calculate_arkvale_scores(query: torch.Tensor, digest: torch.Tensor) -> torch
     return final_scores
 
 
-def calculate_middle_indices(seq_len: int, block_size: int, config: ArkValeConfig) -> (int, int):
-    # TODO: 根据 seq_len 计算 self.digest 中哪些块不是 sink pages 或 win pages
-    # 返回 [start_idx, end_idx)，表示需要选 topk 的块的范围
-    start_idx = config.n_sink_pages
-    end_idx = config.n_sink_pages + (config.page_budget - config.n_sink_pages - config.n_win_pages - 1) 
-    return start_idx, end_idx
-
 def swap_in_page(cls: Attention, cpu_block_id: int, gpu_block_id: int) -> None:
     assert cls.kv_cache_cpu is not None, "CPU KV cache is not initialized"
+    logger.debug(f"swap in page CPU#{cpu_block_id} to GPU#{gpu_block_id}")
     cls.kv_cache[0][:, gpu_block_id].copy_(cls.kv_cache_cpu[0][:, cpu_block_id], non_blocking=True)
 
-def swap_arkvale_pages(cls: Attention, attn_metadata: Any, arkvale_scores: list[torch.Tensor], topk: int) -> None:
+
+def swap_arkvale_pages(cls: Attention, attn_metadata: Any, arkvale_scores: list[torch.Tensor]) -> None:
     """swap in/out arkvale pages according to importance scores
     NOTE: 如果需要访问 attn_metadata 中非 arkvale 开头的部分，需要注意与其他修改(如对 builder 的修改)的兼容性！
     """
+    n_sink_pages = cls.arkvale_config.n_sink_pages
+    n_win_pages = cls.arkvale_config.n_win_pages
+    topk = cls.arkvale_config.page_budget - n_sink_pages - n_win_pages - 1
+
     req_ids = attn_metadata.arkvale_req_ids
     req_lens = attn_metadata.arkvale_req_lens
     req_block_ids = attn_metadata.arkvale_req_block_ids
@@ -488,27 +487,26 @@ def swap_arkvale_pages(cls: Attention, attn_metadata: Any, arkvale_scores: list[
     assert len(req_ids) == len(arkvale_scores)
 
     for req_id, req_len, arkvale_score, req_block_id in zip(req_ids, req_lens, arkvale_scores, req_block_ids):
-        layer_table = cls.layer_tables[req_id]
+        layer_table = cls.layer_tables[req_id][cls.layer_index]
         req_cpu_block_id = req_cpu_block_ids[req_id]
-        assert layer_table is not None, f"Layer table for request {req_id} is None"
         assert cls.kv_cache_cpu is not None, "CPU KV cache is not initialized"
 
-        start_idx, end_idx = calculate_middle_indices(req_len, cls.block_size, cls.arkvale_config)
-        assert start_idx < end_idx, f"Invalid indices: start_idx={start_idx}, end_idx={end_idx}"
+        num_digest_blocks = (req_len - 1) // cls.block_size
+        start_idx, end_idx = n_sink_pages, num_digest_blocks - n_win_pages        
+        assert end_idx - start_idx >= topk, f"Not enough blocks: start_idx={start_idx}, end_idx={end_idx}, topk={topk}"
 
         middle_scores = arkvale_score[start_idx:end_idx]
-        k = min(topk, end_idx - start_idx)
-        _, top_indices_relative = torch.topk(middle_scores, k, largest=True)
+        _, top_indices_relative = torch.topk(middle_scores, topk, largest=True)
         top_indices = top_indices_relative + start_idx
 
         swap_in_page_indices = top_indices.cpu().numpy().tolist()
         swap_out_indices = []
 
-        for i in range(start_idx, end_idx):
-            if layer_table[cls.layer_index][i] not in swap_in_page_indices:
+        for i in range(n_sink_pages, n_sink_pages + topk):
+            if layer_table[i] not in swap_in_page_indices:
                 swap_out_indices.append(i)
             else: 
-                swap_in_page_indices.remove(layer_table[cls.layer_index][i])
+                swap_in_page_indices.remove(layer_table[i])
 
         assert len(swap_in_page_indices) <= len(swap_out_indices), f"{len(swap_in_page_indices)} pages to swap in, {len(swap_out_indices)} pages to swap out"
         for ind, swap_in_page_ind in zip(swap_out_indices, swap_in_page_indices):
@@ -517,7 +515,8 @@ def swap_arkvale_pages(cls: Attention, attn_metadata: Any, arkvale_scores: list[
             swap_in_page(cls, cpu_block_id=req_cpu_block_id[swap_in_page_ind], gpu_block_id=req_block_id[ind])
             # 更新 layer_table
             layer_table[ind] = swap_in_page_ind
-
+        
+        logger.debug(f"layer{cls.layer_index} req{req_id}: layer_table = {layer_table} | swap in {swap_in_page_indices}, swap out {swap_out_indices}. ")
 
 def unified_attention_with_output(
     query: torch.Tensor,
@@ -597,7 +596,7 @@ def unified_attention_with_output(
         
         # topk_scores, topk_indices = torch.topk(arkvale_scores, topk, dim=1, sorted=False)  # 取重要性得分最大的 k 块  TODO: NOTE: 需要忽略 sink pages 和 win pages
         # topk_indices = topk_indices.cpu()   # [num_queries, topk]
-        swap_arkvale_pages(self, attn_metadata, arkvale_scores, self.arkvale_config.topk)
+        swap_arkvale_pages(self, attn_metadata, arkvale_scores)
 
         # TODO: 篡改 AttentionMetadata
         # NOTE: 最终没有在这里修改 OR 改写 FlashAttentionMetadataBuilder，但是注意是上面的 Arkvale 部分可能会用到 metadata（目前不会）

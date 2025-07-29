@@ -227,6 +227,10 @@ class Scheduler(SchedulerInterface):
         # [ArkVale] 记录本轮调度中，哪些请求需要进行 SWAP
         requests_to_swap: list[Request] = []
 
+        # [ArkVale] 记录本轮调度中，哪些 ArkVale Decoding 请求需要分配新的 CPU block
+        # 格式: req_id -> block_id(int)
+        arkvale_req_new_blocks: list[tuple[str, int]] = []
+
         # [ArkVale] 记录需要同步 block ids 的 req (发生在第一次进入 arkvale 解码阶段时)
         # reqs_to_update_block_ids: list[tuple[str, tuple[list[int], ...]]] = []
         # NOTE: 似乎实际并不需要，GPUModelRunner 中，resumed 的请求本身就会覆盖之前的 block_ids 信息
@@ -305,7 +309,7 @@ class Scheduler(SchedulerInterface):
                 request.num_tokens, 0)
 
             # [ArkVale] 如果当前请求的 status 为 RUNNING_ARKVALE_DECODING，说明其正在进行 arkvale 解码
-            # 此时不需要分配新的 block
+            # 此时不需要分配新的 GPU block, 但是当一个块写满时，需要分配一个新的 CPU block
             assert request.status == RequestStatus.RUNNING or \
                 request.status == RequestStatus.RUNNING_ARKVALE_DECODING, (
                 f"Unexpected request status: {request.status}. "
@@ -313,23 +317,29 @@ class Scheduler(SchedulerInterface):
             if request.status == RequestStatus.RUNNING_ARKVALE_DECODING:
                 if request.first_arkvale_decoding:
                     scheduled_resumed_reqs.append(request)
+                    # 如果是第一次进入 arkvale 解码阶段，则需要同步 request 分配的 GPU block ids
+                    gpu_block_ids = self.kv_cache_manager.get_block_ids(request.request_id)
+                    req_to_new_block_ids[request.request_id] = gpu_block_ids
+                    logger.debug(f"request {request.request_id} first arkvale decoding, gpu_block_ids = {gpu_block_ids}")
                 else:
                     scheduled_running_reqs.append(request)
+                    req_to_new_block_ids[request.request_id] = ([],)
+                    if request.num_computed_tokens % self.block_size == 0:
+                        # 当一个块写满时，需要分配一个新的 CPU block
+                        new_cpu_block_id = self.cpu_cache_manager.allocate_new_blocks(request.request_id, request.num_computed_tokens + num_new_tokens)
+                        assert len(new_cpu_block_id) == 1, f"new_cpu_block_id = {new_cpu_block_id}, which is not expected."
+                        arkvale_req_new_blocks.append((request.request_id, new_cpu_block_id[0].block_id))
+                
                 if request.use_structured_output:
                     structured_output_request_ids[request.request_id] = req_index
-                req_to_new_block_ids[request.request_id] = ([],)
+
                 num_scheduled_tokens[request.request_id] = num_new_tokens
                 token_budget -= num_new_tokens
                 req_index += 1
 
-                if request.first_arkvale_decoding:
-                    # 如果是第一次进入 arkvale 解码阶段，则需要同步 request 分配的 GPU block ids
-                    gpu_block_ids = self.kv_cache_manager.get_block_ids(request.request_id)
-                    req_to_new_block_ids[request.request_id] = gpu_block_ids
-
                 request.first_arkvale_decoding = False
                 continue
-
+        
             # 如果当前请求的 status 为 RUNNING，则需要为 request 分配新的 block，使其拥有足够的 slot
             # 如果分配失败，则会不断抢占一个低优先级的请求，直到分配成功为止
             while True:
@@ -695,7 +705,8 @@ class Scheduler(SchedulerInterface):
             structured_output_request_ids=structured_output_request_ids,
             grammar_bitmask=grammar_bitmask,
             reqs_to_swap_out=reqs_to_swap_out,  # [ArkVale] 记录本轮调度中，哪些 GPU 块需要移动到 CPU 块
-            reqs_to_swap_out_metadata=reqs_to_swap_out_metadata
+            reqs_to_swap_out_metadata=reqs_to_swap_out_metadata,
+            arkvale_req_new_blocks=arkvale_req_new_blocks,
         )
 
         # new_req_ids = [req_data.req_id for req_data in new_reqs_data]
@@ -912,7 +923,7 @@ class Scheduler(SchedulerInterface):
         self,
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
-    ) -> dict[int, EngineCoreOutputs]:
+        ) -> dict[int, EngineCoreOutputs]:
         sampled_token_ids = model_runner_output.sampled_token_ids  # 模型采样生成的token ID列表
         spec_token_ids = model_runner_output.spec_token_ids  # 推测解码(speculative decoding)生成的token ID列表
         logprobs = model_runner_output.logprobs  # 生成token的对数概率值

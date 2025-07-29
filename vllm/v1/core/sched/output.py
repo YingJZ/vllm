@@ -161,3 +161,7 @@ class SchedulerOutput:
     reqs_to_swap_out: Optional[dict[str, list[tuple[int, int]]]] = None
 
     reqs_to_swap_out_metadata: Optional[CachedRequestData] = None
+
+    # [ArkVale] 记录本轮调度中，哪些 ArkVale Decoding 请求需要分配新的 CPU block
+    # 结构：req_id -> 需要分配的 CPU block id   
+    arkvale_req_new_blocks: Optional[list[str, int]] = None

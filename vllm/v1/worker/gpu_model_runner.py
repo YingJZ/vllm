@@ -16,7 +16,7 @@ import torch.nn as nn
 from tqdm import tqdm
 
 from vllm.arkvale.config import ArkValeConfig
-from vllm.arkvale.digest import calc_digest
+from vllm.arkvale.digest import calc_digest, calc_digest_single_block
 import vllm.envs as envs
 from vllm.attention import AttentionType, get_attn_backend
 from vllm.attention.backends.abstract import AttentionBackend
@@ -53,6 +53,7 @@ from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
 from vllm.v1.attention.backends.mamba_attn import Mamba2AttentionBackend
 from vllm.v1.attention.backends.utils import (AttentionMetadataBuilder,
                                               CommonAttentionMetadata)
+from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.encoder_cache_manager import compute_encoder_budget
 from vllm.v1.kv_cache_interface import (AttentionSpec, FullAttentionSpec,
                                         KVCacheConfig, KVCacheSpec, MambaSpec,
@@ -169,7 +170,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # self.model: nn.Module  # Set after load_model
         # Initialize in initialize_kv_cache
         self.kv_caches: list[torch.Tensor] = []
-        self.kv_caches_cpu: list[torch.Tensor] = [] # [ArkVale] 用于存储 KV 块的 CPU 内存
+        self.kv_caches_cpu: list[torch.Tensor] = [] # [ArkVale] 用于存储 KV 块的 CPU 内存 (pin_memory=True)
         self.layer_name_to_index: dict[str, int] = {} # [ArkVale] layer_name -> kv_cache 中的 index 的映射关系
         self.attn_metadata_builders: list[AttentionMetadataBuilder] = []
         self.attn_backends: list[type[AttentionBackend]] = []
@@ -325,13 +326,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # from the KV cache of `shared_kv_cache_layers[layer_name]`.
         self.shared_kv_cache_layers: dict[str, str] = {}
 
-        # [ArkVale] 用于存储 digest 的 dict
+        # [ArkVale] 用于存储 digest 的 dict. tensor 位于 GPU (self.device)
         # 结构：req_id -> digest (num_layers, 2, self.digest_max_num_blocks, num_kv_heads, head_size)
         self.digests: dict[str, torch.Tensor] = dict()
         self.digests_binded: bool = False
         # 单个 req 的 digest 最多占多少块 (上取整)
         self.digest_max_num_blocks = (self.max_num_tokens - 1) // self.cache_config.block_size + 1
         # [ArkVale] 用于存储一个 req 每层 layer 对应的实际 block (-1 表示空)
+        # 结构: req_id -> (num_layers, num_blocks)
         self.layer_tables: dict[str, torch.Tensor] = dict()
         # [ArkVale] HACK: 配置项暂时通过 config.py 写死了
         self.arkvale_config = ArkValeConfig()
@@ -580,6 +582,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self._may_reorder_batch(scheduler_output)
         # Refresh batch metadata with any pending updates.
         self.input_batch.refresh_metadata()
+        logger.debug(f"_update_states 后，input_batch 中的请求：{self.input_batch.req_ids}")
 
     def _get_cumsum_and_arange(
         self,
@@ -758,7 +761,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         query_start_loc = self.query_start_loc[:num_reqs + 1]
         seq_lens = self.seq_lens[:num_reqs].clone()  # [ArkVale] 复制一份，避免后续修改影响原数据
 
-        # TODO: 修改 arkvale decode 阶段的请求的 seq_lens
+        # [ArkVale] 修改 arkvale decode 阶段的请求的 seq_lens
         block_size = self.cache_config.block_size
         for req_id in arkvale_req_ids:
             req_ind = self.input_batch.req_id_to_index[req_id]
@@ -797,6 +800,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ))
             # [ArkVale] 避免修改 builder 本身，在基础的 builder 完成后，再添加 arkvale 相关的信息
             if len(arkvale_req_ids) > 0:
+                # 更改 max_seq_len 为考虑 arkvale 后的结果
+                attn_metadata_i.max_seq_len = int(common_attn_metadata.seq_lens.max())
+
                 assert type(attn_metadata_i) == FlashAttentionMetadata
                 attn_metadata_i.arkvale_decode_tokens = torch.tensor(arkvale_token_mask, dtype=torch.bool)
                 attn_metadata_i.arkvale_req_ids = arkvale_req_ids   # list[str]
@@ -816,9 +822,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 max_len = -1
                 for req_id in arkvale_req_ids:
                     req_state = self.requests[req_id]
-                    cpu_block_ids[req_id] = req_state.block_ids[kv_cache_group_id]
+                    cpu_block_ids[req_id] = req_state.cpu_block_ids
                 attn_metadata_i.arkvale_req_cpu_block_ids = cpu_block_ids   # dict[str, list[int]]
-
 
             # 这里给每个层都分配了 attn_metadata
             # kv_cache_group_spec.layer_names 中包含所有 attention 层的名字
@@ -2422,7 +2427,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             assert block_size == self.cache_config.block_size, f"unexpected kv_cache shape: {kv_cache.shape}"
             num_cpu_blocks = int(self.arkvale_config.cpu_blocks_ratio * num_blocks)
             kv_caches_cpu[layer_name] = torch.zeros(
-                (2, num_cpu_blocks, block_size, num_kv_heads, head_size), dtype=self.kv_cache_dtype, device="cpu")
+                (2, num_cpu_blocks, block_size, num_kv_heads, head_size), dtype=self.kv_cache_dtype, device="cpu", pin_memory=True)
         
         # bind
         bind_kv_cache_cpu(kv_caches_cpu,
@@ -2544,7 +2549,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         for req_id, block_pairs in reqs_to_swap_out.items():
             # block_pairs 是 [(gpu_block_id, cpu_block_id), ...]
             gpu_block_ids, cpu_block_ids = zip(*block_pairs)
-            self.requests[req_id].cpu_block_ids = tuple(list(cpu_block_ids))
+            self.requests[req_id].cpu_block_ids = list(cpu_block_ids)
 
         # 实际的数据复制 CPU -> GPU
         for kv_cache, kv_cache_cpu in zip(self.kv_caches, self.kv_caches_cpu):
@@ -2600,7 +2605,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.layer_tables[req_id][:, :self.arkvale_config.n_sink_pages] = torch.arange(self.arkvale_config.n_sink_pages)
 
                 # 初始化 layer_table 的最后 n_win_pages + 1 列
-                num_blocks = len(self.requests[req_id].block_ids)
+                num_blocks = len(self.requests[req_id].block_ids[0])
                 for idx in range(0, self.arkvale_config.n_win_pages + 1):
                     self.layer_tables[req_id][:, -1 - idx] = num_blocks - 1 - idx
             else:
@@ -2613,6 +2618,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 forward_context[layer_name].layer_tables = self.layer_tables
             else:
                 break
+        
+        # 测试：输出任意一个 req 的 layer_table
+        if self.layer_tables:
+            # 输出任意一个 req 的 layer_table
+            sample_req_id = next(iter(self.layer_tables.keys()))
+            logger.debug(f"layer_tables[{sample_req_id}]:")
+            for layer_idx in range(self.layer_tables[sample_req_id].shape[0]):
+                logger.debug(f"  layer {layer_idx}: {self.layer_tables[sample_req_id][layer_idx].tolist()}")
 
     def execute_model(
         self,
@@ -2624,6 +2637,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # [ArkVale] 如果本批次有需要进行 SWAP 的请求，则将这些请求的 KV 块异步复制到 CPU 内存中
         #           同时需要为这些块产生对应的 digest，用于后续的 KV 迁移
+        swap_finished = dict()
         if scheduler_output.reqs_to_swap_out:
             # [ArkVale] ArkVale swapping 的 req 的状态也需要更新（暂时只需要更新 num_computed_tokens）
             md = scheduler_output.reqs_to_swap_out_metadata
@@ -2640,9 +2654,39 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             swap_finished = self._swap_out_kv_caches(scheduler_output.reqs_to_swap_out)
             self._generate_digests(scheduler_output.reqs_to_swap_out)
             self._init_layer_table(scheduler_output.reqs_to_swap_out.keys())
-        else:
-            swap_finished = dict()
-            
+        
+        # [ArkVale] 如果本批次有需要分配新的 CPU block 的请求，则:
+        # 1. 将这个块从GPU备份到CPU 
+        # 2. 计算 digest
+        # 3. 更新 layer_table，对 win page 的数据进行平移 [TODO] NOTE: 暂未实现，不实现 win page 了
+        #    不实现 win page 的话只需要更新 layer_table 中最后一列即可（同时清空对应的 GPU block）
+        if scheduler_output.arkvale_req_new_blocks:
+            for req_id, cpu_block_id in scheduler_output.arkvale_req_new_blocks:
+                gpu_block_id = self.requests[req_id].block_ids[0][-1]
+
+                # 计算 digest
+                calc_digest_single_block(
+                    kv_caches=self.kv_caches,
+                    block_id=gpu_block_id,
+                    digests=self.digests[req_id],
+                    num_computed_tokens=self.requests[req_id].num_computed_tokens,
+                )
+
+                # 数据 GPU->CPU 同步
+                for kv_cache, kv_cache_cpu in zip(self.kv_caches, self.kv_caches_cpu):
+                    kv_cache_cpu[:, cpu_block_id].copy_(kv_cache[:, gpu_block_id], non_blocking=True)
+
+                # 清空最后一个 GPU block 的值
+                for kv_cache in self.kv_caches:
+                    kv_cache[:, gpu_block_id].zero_()
+                
+                # 更新最后一列 layer_table
+                num_blocks = self.requests[req_id].num_computed_tokens // self.cache_config.block_size
+                self.layer_tables[req_id][:, -1] = num_blocks - 1
+
+                # 更新 requests 中的 block_ids
+                self.requests[req_id].cpu_block_ids.append(cpu_block_id)
+
         # 2. 如果本批次没有需要推理的token，直接返回空结果或仅做KV迁移
         if not scheduler_output.total_num_scheduled_tokens:
             if not has_kv_transfer_group():
