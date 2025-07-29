@@ -340,6 +340,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # NOTE: 在这里新增的数据结构，需要在请求完成后进行销毁！
         # 具体在 `_update_states` 函数的开头处理
 
+        # [ArkVale] 初始化 CUDA stream pool 用于异步 KV cache 操作
+        self.kv_swap_streams = []
+        self.pending_swap_operations = []  # 存储未完成的swap操作，用于延迟同步
+        self._init_kv_swap_streams()
+
     def _may_reorder_batch(self, scheduler_output: "SchedulerOutput") -> None:
         """
         Update the order of requests in the batch based on the attention
@@ -2403,6 +2408,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                       self.compilation_config.static_forward_context,
                       self.kv_caches)
 
+        # [ArkVale] 根据实际层数调整 CUDA stream 数量
+        self._adjust_stream_count_for_layers()
+
         # [Arkvale] 初始化 layer_name -> kv_cache 中的 index 的映射关系
         index2name = defaultdict(list)
         for layer_name in kv_caches:
@@ -2540,24 +2548,33 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         return kv_cache_spec
     
-    def _swap_out_kv_caches(self, reqs_to_swap_out: dict[str, list[tuple[int, int]]]) -> dict[str, bool]:
+    def _swap_out_kv_caches(self, reqs_to_swap_out: dict[str, list[tuple[int, int]]]) -> None:
         """
         [ArkVale] 将 GPU 块复制到 CPU 块
-        [TODO][HACK] 目前为暂时的同步实现，需要优化为异步实现
+        [优化] 使用成员变量的 CUDA stream 并支持延迟同步，与模型 forward 并行
         """
         # 更新 self.requests 中的每个请求的 cpu_block_ids
         for req_id, block_pairs in reqs_to_swap_out.items():
             # block_pairs 是 [(gpu_block_id, cpu_block_id), ...]
             gpu_block_ids, cpu_block_ids = zip(*block_pairs)
             self.requests[req_id].cpu_block_ids = list(cpu_block_ids)
+        
+        num_streams = len(self.kv_swap_streams)
+        
+        # 异步复制不同层的 KV cache (不同层分配到不同的 CUDA stream)
+        for layer_idx, (kv_cache, kv_cache_cpu) in enumerate(zip(self.kv_caches, self.kv_caches_cpu)):
+            stream_idx = layer_idx % num_streams
+            with torch.cuda.stream(self.kv_swap_streams[stream_idx]):
+                for req_id, block_pairs in reqs_to_swap_out.items():
+                    for gpu_block_id, cpu_block_id in block_pairs:
+                        kv_cache_cpu[:, cpu_block_id].copy_(
+                            kv_cache[:, gpu_block_id], 
+                            non_blocking=True
+                        )
+        
+        # 记录有待完成的 swap 操作，延迟到 execute_model 末尾同步
+        self.pending_swap_operations.extend(reqs_to_swap_out.keys())
 
-        # 实际的数据复制 CPU -> GPU
-        for kv_cache, kv_cache_cpu in zip(self.kv_caches, self.kv_caches_cpu):
-            for req_id, block_pairs in reqs_to_swap_out.items():
-                for gpu_block_id, cpu_block_id in block_pairs:
-                    kv_cache_cpu[:, cpu_block_id].copy_(kv_cache[:, gpu_block_id], non_blocking=True)  
-
-        return {req_id: True for req_id in reqs_to_swap_out.keys()}
 
     def _bind_digests(self, forward_context: dict[str, "Attention"]) -> None:
         """[ArkVale] 将 digests 绑定到各个 Attention 层"""
@@ -2637,7 +2654,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # [ArkVale] 如果本批次有需要进行 SWAP 的请求，则将这些请求的 KV 块异步复制到 CPU 内存中
         #           同时需要为这些块产生对应的 digest，用于后续的 KV 迁移
-        swap_finished = dict()
         if scheduler_output.reqs_to_swap_out:
             # [ArkVale] ArkVale swapping 的 req 的状态也需要更新（暂时只需要更新 num_computed_tokens）
             md = scheduler_output.reqs_to_swap_out_metadata
@@ -2651,7 +2667,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
                 assert req_id not in self.input_batch._req_ids, f"ArkVale swap out 阶段的请求不应该出现在 input_batch 中 (req_id={req_id})"
 
-            swap_finished = self._swap_out_kv_caches(scheduler_output.reqs_to_swap_out)
+            self._swap_out_kv_caches(scheduler_output.reqs_to_swap_out)
             self._generate_digests(scheduler_output.reqs_to_swap_out)
             self._init_layer_table(scheduler_output.reqs_to_swap_out.keys())
         
@@ -2913,6 +2929,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             get_kv_transfer_group().clear_connector_metadata()
         self.eplb_step()
 
+        # [ArkVale] 同步所有待完成的 swap 操作，确保数据传输完成
+        swap_finished = self._sync_pending_swap_operations()
+        assert len(swap_finished.keys()) == len(scheduler_output.reqs_to_swap_out.keys()), \
+            f"swap_finished 中的请求数量与 reqs_to_swap_out 中的请求数量不一致: {swap_finished.keys()} != {scheduler_output.reqs_to_swap_out.keys()}"
+
         # 25. 返回最终推理结果
         return ModelRunnerOutput(
             req_ids=self.input_batch.req_ids,
@@ -2978,3 +2999,32 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 "the mamba page size")
 
         return attn_page_size
+
+    def _init_kv_swap_streams(self):
+        """[ArkVale] 初始化 CUDA stream pool 用于 KV cache 异步操作"""
+        num_streams = 4
+        self.kv_swap_streams = [torch.cuda.Stream() for _ in range(num_streams)]
+        logger.info(f"[ArkVale] 初始化了 {num_streams} 个 CUDA streams 用于 KV cache 异步操作")
+    
+    def _adjust_stream_count_for_layers(self):
+        """[ArkVale] 根据实际的层数调整 stream 数量（在 kv_cache 初始化后调用）"""
+        if hasattr(self, 'kv_caches') and self.kv_caches:
+            for stream in self.kv_swap_streams:
+                del stream
+            
+            num_layers = len(self.kv_caches)
+            optimal_streams = min(8, max(2, num_layers))
+            self.kv_swap_streams = [torch.cuda.Stream() for _ in range(optimal_streams)]
+            logger.info(f"[ArkVale] 根据 {num_layers} 层调整为 {optimal_streams} 个 CUDA streams")
+    
+    def _sync_pending_swap_operations(self) -> dict[str, bool]:
+        """[ArkVale] 同步所有待完成的 swap 操作"""
+        swap_finished: dict[str, bool] = dict()
+        if self.pending_swap_operations:
+            for stream in self.kv_swap_streams:
+                stream.synchronize()
+            for req_id in self.pending_swap_operations:
+                swap_finished[req_id] = True
+            self.pending_swap_operations.clear()
+            logger.debug("[ArkVale] 已同步所有待完成的 swap 操作")
+        return swap_finished
