@@ -178,6 +178,20 @@ class Scheduler(SchedulerInterface):
         self.page_budgets = arkvale_config.page_budget
         self.n_sink_pages = arkvale_config.n_sink_pages
         self.n_win_pages = arkvale_config.n_win_pages
+        
+        # [ArkVale] 异步 swap 完成通知队列
+        self.async_swap_completed_reqs = set()  # 存储异步完成的 swap 请求 ID
+
+    def on_swap_completed(self, completed_req_ids: list[str]):
+        """[ArkVale] GPUModelRunner 的回调函数，当异步 swap 完成时调用"""
+        for req_id in completed_req_ids:
+            self.async_swap_completed_reqs.add(req_id)
+            logger.debug(f"[ArkVale] 收到 swap 完成通知: {req_id}")
+    
+    def set_model_runner_callback(self, model_runner):
+        """[ArkVale] 设置与 GPUModelRunner 的回调连接"""
+        model_runner.set_swap_completion_callback(self.on_swap_completed)
+        logger.info("[ArkVale] 已建立与 GPUModelRunner 的异步回调连接")
 
     def schedule(self) -> SchedulerOutput:
         # num_blocks = {}
@@ -1061,6 +1075,19 @@ class Scheduler(SchedulerInterface):
         self._update_from_kv_xfer_finished(model_runner_output)
 
         # [ArkVale] 如果一个 req 的所有 block 均已复制完成，则将该 req 的状态从 RUNNING_WAITING_FOR_SWAP 改为 RUNNING
+        # 处理异步完成的 swap 请求
+        for req in self.running:
+            if (req.status == RequestStatus.RUNNING_WAITING_FOR_SWAP and 
+                req.request_id in self.async_swap_completed_reqs):
+                req.status = RequestStatus.RUNNING_ARKVALE_DECODING
+                # 释放 prefill 阶段占用的显存 (除了 sink pages 和 win pages!)
+                # 为 decode 阶段需要需要占用的显存预分配足够的空间
+                self.kv_cache_manager.prepare_for_decoding(req, self.page_budgets, self.n_sink_pages, self.n_win_pages)
+                req.first_arkvale_decoding = True
+                self.async_swap_completed_reqs.remove(req.request_id)
+                logger.debug(f"[ArkVale] 请求 {req.request_id} 异步 swap 完成，状态更新为 RUNNING_ARKVALE_DECODING")
+                
+        # 兼容原有的同步方式（如果 ModelRunnerOutput 中还有 swap_finished 信息）
         if model_runner_output.swap_finished is not None:
             for req in self.running:
                 if req.status == RequestStatus.RUNNING_WAITING_FOR_SWAP:

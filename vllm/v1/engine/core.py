@@ -123,6 +123,21 @@ class EngineCore:
             log_stats=self.log_stats,
         )
 
+        # [ArkVale] 建立 Scheduler 与 GPUModelRunner 之间的异步 swap 回调连接
+        if hasattr(self.scheduler, 'set_model_runner_callback'):
+            # 获取 GPUModelRunner 实例（假设是单 GPU 场景）
+            try:
+                # 通过 model_executor 获取 worker，再获取 model_runner
+                if hasattr(self.model_executor, 'driver_worker') and hasattr(self.model_executor.driver_worker, 'model_runner'):
+                    model_runner = self.model_executor.driver_worker.model_runner
+                    if model_runner and hasattr(model_runner, 'set_swap_completion_callback'):
+                        self.scheduler.set_model_runner_callback(model_runner)
+                        logger.info("[ArkVale] 成功建立异步 swap 回调连接")
+                else:
+                    logger.warning("[ArkVale] 无法找到 model_runner 实例")
+            except Exception as e:
+                logger.warning(f"[ArkVale] 建立异步 swap 回调连接失败: {e}")
+
         # Setup MM Input Mapper.
         self.mm_input_cache_server = MirroredProcessingCache(
             vllm_config.model_config)
