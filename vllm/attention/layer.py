@@ -444,26 +444,43 @@ direct_register_custom_op(
 )
 
 
-def calculate_arkvale_scores(query: torch.Tensor, digest: torch.Tensor) -> torch.Tensor:
-    """计算每个 digest 的分数，会对所有 query 和所有 head 取平均
-    Args:
-        query: [num_queries, num_kv_heads, head_size]
-        digest: [2, num_blocks, num_kv_heads, head_size]
-    """
-    b_max = digest[0]   # [num_blocks, num_kv_heads, head_size]
-    b_min = digest[1]
+def calculate_arkvale_scores(self: Attention, attn_metadata, arkvale_query: torch.Tensor) -> torch.Tensor:
+    arkvale_scores: list[torch.Tensor] = []
+    for i, req_id in enumerate(attn_metadata.arkvale_req_ids):
+        query_i = arkvale_query[i:i+1]  # [1, num_q_heads, head_size]
+        digest_i = self.digests[req_id][self.layer_index]  # [2, digest_max_num_blocks, num_kv_heads, head_size]
+        
+        # digest_i[0] 存储 key 的最小值, digest_i[1] 存储 key 的最大值
+        key_digest_min = digest_i[0]  # [digest_max_num_blocks, num_kv_heads, head_size]
+        key_digest_max = digest_i[1]  # [digest_max_num_blocks, num_kv_heads, head_size]
+        
+        # 处理 MQA 情况: q heads 数量与 kv heads 数量不同, 需要将 query 重复以匹配 kv heads 的数量
+        num_q_heads = query_i.shape[1]
+        num_kv_heads = key_digest_min.shape[1]
+        
+        if num_q_heads != num_kv_heads:
+            repeat_factor = num_q_heads // num_kv_heads
+            query_expanded = query_i.view(1, num_kv_heads, repeat_factor, -1).mean(dim=2)  # [1, num_kv_heads, head_size]
+        else:
+            query_expanded = query_i  # [1, num_q_heads, head_size]
+        
+        # 计算重要性得分：使用点乘
+        # query_expanded: [1, num_kv_heads, head_size]
+        # key_digest_min/max: [digest_max_num_blocks, num_kv_heads, head_size]
+        
+        # 确保数据类型一致性，避免 einsum 操作中的类型不匹配
+        target_dtype = key_digest_min.dtype
+        if query_expanded.dtype != target_dtype:
+            query_expanded = query_expanded.to(target_dtype)
+        
+        # 计算与最小值和最大值的点乘得分
+        scores_min = torch.einsum('qhd,bhd->qb', query_expanded, key_digest_min)  # [1, digest_max_num_blocks]
+        scores_max = torch.einsum('qhd,bhd->qb', query_expanded, key_digest_max)  # [1, digest_max_num_blocks]
 
-    q = query.unsqueeze(1)   # [num_queries, 1, num_kv_heads, head_size]
-    b_max = b_max.unsqueeze(0)   # [1, num_blocks, num_kv_heads, head_size]
-    b_min = b_min.unsqueeze(0)
+        scores = torch.max(scores_min, scores_max)  # [1, digest_max_num_blocks]
+        arkvale_scores.append(scores.squeeze(0))
 
-    prod_max = q * b_max   # [num_queries, num_blocks, num_kv_heads, head_size]
-    prod_min = q * b_min
-
-    head_scores = torch.max(prod_max, prod_min).sum(dim=-1)  # [num_queries, num_blocks, num_kv_heads]
-
-    final_scores = head_scores.mean(dim=-1)  # [num_queries, num_blocks]
-    return final_scores
+    return arkvale_scores
 
 
 def swap_in_page(cls: Attention, cpu_block_id: int, gpu_block_id: int) -> None:
@@ -543,63 +560,15 @@ def unified_attention_with_output(
         assert self.kv_cache_cpu is not None and self.layer_tables is not None and self.digests is not None
         arkvale_query = query[attn_metadata.arkvale_decode_tokens]  # 获取处于 arkvale decode 阶段的 query [num_queries, num_q_heads, head_size]
         assert len(arkvale_query) == len(attn_metadata.arkvale_req_ids)
-        
-        logger.debug(f"ArkVale decode tokens: {attn_metadata.arkvale_decode_tokens}")
-        logger.debug(f"ArkVale req ids: {attn_metadata.arkvale_req_ids}")
-        logger.debug(f"ArkVale req lens: {attn_metadata.arkvale_req_lens}")
-        logger.debug(f"ArkVale req block ids: {attn_metadata.arkvale_req_block_ids}")
-        logger.debug(f"ArkVale req cpu block ids: {attn_metadata.arkvale_req_cpu_block_ids}")
 
         # 计算重要性得分
         # NOTE: 每个 query 属于不同的 req_id, digest 也不同
-        
-        # 为每个 query 计算重要性得分
-        arkvale_scores: list[torch.Tensor] = []
-        for i, req_id in enumerate(attn_metadata.arkvale_req_ids):
-            query_i = arkvale_query[i:i+1]  # [1, num_q_heads, head_size]
-            digest_i = self.digests[req_id][self.layer_index]  # [2, digest_max_num_blocks, num_kv_heads, head_size]
-            
-            # digest_i[0] 存储 key 的最小值, digest_i[1] 存储 key 的最大值
-            key_digest_min = digest_i[0]  # [digest_max_num_blocks, num_kv_heads, head_size]
-            key_digest_max = digest_i[1]  # [digest_max_num_blocks, num_kv_heads, head_size]
-            
-            # 处理 MQA 情况：q heads 数量与 kv heads 数量不同
-            # 需要将 query 重复以匹配 kv heads 的数量
-            num_q_heads = query_i.shape[1]
-            num_kv_heads = key_digest_min.shape[1]
-            
-            if num_q_heads != num_kv_heads:
-                # MQA 情况：将 query 重复以匹配 kv heads
-                repeat_factor = num_q_heads // num_kv_heads
-                query_expanded = query_i.view(1, num_kv_heads, repeat_factor, -1).mean(dim=2)  # [1, num_kv_heads, head_size]
-            else:
-                query_expanded = query_i  # [1, num_q_heads, head_size]
-            
-            # 计算重要性得分：使用点乘
-            # query_expanded: [1, num_kv_heads, head_size]
-            # key_digest_min/max: [digest_max_num_blocks, num_kv_heads, head_size]
-            
-            # 确保数据类型一致性，避免 einsum 操作中的类型不匹配
-            target_dtype = key_digest_min.dtype
-            if query_expanded.dtype != target_dtype:
-                query_expanded = query_expanded.to(target_dtype)
-            
-            # 计算与最小值和最大值的点乘得分
-            scores_min = torch.einsum('qhd,bhd->qb', query_expanded, key_digest_min)  # [1, digest_max_num_blocks]
-            scores_max = torch.einsum('qhd,bhd->qb', query_expanded, key_digest_max)  # [1, digest_max_num_blocks]
+        arkvale_scores = calculate_arkvale_scores(self, attn_metadata, arkvale_query)  # list[Tensor]
 
-            scores = torch.max(scores_min, scores_max)  # [1, digest_max_num_blocks]
-            
-            arkvale_scores.append(scores.squeeze(0))
-            
-        # arkvale_scores = calculate_arkvale_scores(arkvale_query, self.digests)  # 计算每个 query 在各个块上的重要性得分 [num_queries, num_blocks] TODO: NOTE: win pages 中的最后一块可能不在 digest 中
-        
-        # topk_scores, topk_indices = torch.topk(arkvale_scores, topk, dim=1, sorted=False)  # 取重要性得分最大的 k 块  TODO: NOTE: 需要忽略 sink pages 和 win pages
-        # topk_indices = topk_indices.cpu()   # [num_queries, topk]
-        swap_arkvale_pages(self, attn_metadata, arkvale_scores)
+        # 根据重要性得分交换 arkvale 页面
+        swap_arkvale_pages(self, attn_metadata, arkvale_scores)  # NOTE: 需要忽略 sink pages 和 win pages
 
-        # TODO: 篡改 AttentionMetadata
-        # NOTE: 最终没有在这里修改 OR 改写 FlashAttentionMetadataBuilder，但是注意是上面的 Arkvale 部分可能会用到 metadata（目前不会）
+        # NOTE: 这里没有"篡改" FlashAttentionMetadata, 而是在 _prepare_inputs() 中修改了 attn_metadata, 使其符合 arkvale 的需要
 
     self.impl.forward(self,
                       query,
