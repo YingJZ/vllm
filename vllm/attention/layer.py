@@ -23,6 +23,7 @@ from vllm.platforms import _Backend, current_platform
 from vllm.utils import direct_register_custom_op
 from vllm.v1.attention.backends.utils import validate_kv_sharing_target
 from vllm.arkvale.config import ArkValeConfig
+from vllm.arkvale import benchmark
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -445,40 +446,41 @@ direct_register_custom_op(
 
 
 def calculate_arkvale_scores(self: Attention, attn_metadata, arkvale_query: torch.Tensor) -> torch.Tensor:
-    arkvale_scores: list[torch.Tensor] = []
-    for i, req_id in enumerate(attn_metadata.arkvale_req_ids):
-        query_i = arkvale_query[i:i+1]  # [1, num_q_heads, head_size]
-        digest_i = self.digests[req_id][self.layer_index]  # [2, digest_max_num_blocks, num_kv_heads, head_size]
-        
-        # digest_i[0] 存储 key 的最小值, digest_i[1] 存储 key 的最大值
-        key_digest_min = digest_i[0]  # [digest_max_num_blocks, num_kv_heads, head_size]
-        key_digest_max = digest_i[1]  # [digest_max_num_blocks, num_kv_heads, head_size]
-        
-        # 处理 MQA 情况: q heads 数量与 kv heads 数量不同, 需要将 query 重复以匹配 kv heads 的数量
-        num_q_heads = query_i.shape[1]
-        num_kv_heads = key_digest_min.shape[1]
-        
-        if num_q_heads != num_kv_heads:
-            repeat_factor = num_q_heads // num_kv_heads
-            query_expanded = query_i.view(1, num_kv_heads, repeat_factor, -1).mean(dim=2)  # [1, num_kv_heads, head_size]
-        else:
-            query_expanded = query_i  # [1, num_q_heads, head_size]
-        
-        # 计算重要性得分：使用点乘
-        # query_expanded: [1, num_kv_heads, head_size]
-        # key_digest_min/max: [digest_max_num_blocks, num_kv_heads, head_size]
-        
-        # 确保数据类型一致性，避免 einsum 操作中的类型不匹配
-        target_dtype = key_digest_min.dtype
-        if query_expanded.dtype != target_dtype:
-            query_expanded = query_expanded.to(target_dtype)
-        
-        # 计算与最小值和最大值的点乘得分
-        scores_min = torch.einsum('qhd,bhd->qb', query_expanded, key_digest_min)  # [1, digest_max_num_blocks]
-        scores_max = torch.einsum('qhd,bhd->qb', query_expanded, key_digest_max)  # [1, digest_max_num_blocks]
+    with benchmark.time_estimate():
+        arkvale_scores: list[torch.Tensor] = []
+        for i, req_id in enumerate(attn_metadata.arkvale_req_ids):
+            query_i = arkvale_query[i:i+1]  # [1, num_q_heads, head_size]
+            digest_i = self.digests[req_id][self.layer_index]  # [2, digest_max_num_blocks, num_kv_heads, head_size]
+            
+            # digest_i[0] 存储 key 的最小值, digest_i[1] 存储 key 的最大值
+            key_digest_min = digest_i[0]  # [digest_max_num_blocks, num_kv_heads, head_size]
+            key_digest_max = digest_i[1]  # [digest_max_num_blocks, num_kv_heads, head_size]
+            
+            # 处理 MQA 情况: q heads 数量与 kv heads 数量不同, 需要将 query 重复以匹配 kv heads 的数量
+            num_q_heads = query_i.shape[1]
+            num_kv_heads = key_digest_min.shape[1]
+            
+            if num_q_heads != num_kv_heads:
+                repeat_factor = num_q_heads // num_kv_heads
+                query_expanded = query_i.view(1, num_kv_heads, repeat_factor, -1).mean(dim=2)  # [1, num_kv_heads, head_size]
+            else:
+                query_expanded = query_i  # [1, num_q_heads, head_size]
+            
+            # 计算重要性得分：使用点乘
+            # query_expanded: [1, num_kv_heads, head_size]
+            # key_digest_min/max: [digest_max_num_blocks, num_kv_heads, head_size]
+            
+            # 确保数据类型一致性，避免 einsum 操作中的类型不匹配
+            target_dtype = key_digest_min.dtype
+            if query_expanded.dtype != target_dtype:
+                query_expanded = query_expanded.to(target_dtype)
+            
+            # 计算与最小值和最大值的点乘得分
+            scores_min = torch.einsum('qhd,bhd->qb', query_expanded, key_digest_min)  # [1, digest_max_num_blocks]
+            scores_max = torch.einsum('qhd,bhd->qb', query_expanded, key_digest_max)  # [1, digest_max_num_blocks]
 
-        scores = torch.max(scores_min, scores_max)  # [1, digest_max_num_blocks]
-        arkvale_scores.append(scores.squeeze(0))
+            scores = torch.max(scores_min, scores_max)  # [1, digest_max_num_blocks]
+            arkvale_scores.append(scores.squeeze(0))
 
     return arkvale_scores
 
@@ -508,30 +510,34 @@ def swap_arkvale_pages(cls: Attention, attn_metadata: Any, arkvale_scores: list[
         req_cpu_block_id = req_cpu_block_ids[req_id]
         assert cls.kv_cache_cpu is not None, "CPU KV cache is not initialized"
 
-        num_digest_blocks = (req_len - 1) // cls.block_size
-        start_idx, end_idx = n_sink_pages, num_digest_blocks - n_win_pages        
-        assert end_idx - start_idx >= topk, f"Not enough blocks: start_idx={start_idx}, end_idx={end_idx}, topk={topk}"
+        # 页面选择逻辑 - 添加计时
+        with benchmark.time_select():
+            num_digest_blocks = (req_len - 1) // cls.block_size
+            start_idx, end_idx = n_sink_pages, num_digest_blocks - n_win_pages        
+            assert end_idx - start_idx >= topk, f"Not enough blocks: start_idx={start_idx}, end_idx={end_idx}, topk={topk}"
 
-        middle_scores = arkvale_score[start_idx:end_idx]
-        _, top_indices_relative = torch.topk(middle_scores, topk, largest=True)
-        top_indices = top_indices_relative + start_idx
+            middle_scores = arkvale_score[start_idx:end_idx]
+            _, top_indices_relative = torch.topk(middle_scores, topk, largest=True)
+            top_indices = top_indices_relative + start_idx
 
-        swap_in_page_indices = top_indices.cpu().numpy().tolist()
-        swap_out_indices = []
+            swap_in_page_indices = top_indices.cpu().numpy().tolist()
+            swap_out_indices = []
 
-        for i in range(n_sink_pages, n_sink_pages + topk):
-            if layer_table[i] not in swap_in_page_indices:
-                swap_out_indices.append(i)
-            else: 
-                swap_in_page_indices.remove(layer_table[i])
+            for i in range(n_sink_pages, n_sink_pages + topk):
+                if layer_table[i] not in swap_in_page_indices:
+                    swap_out_indices.append(i)
+                else: 
+                    swap_in_page_indices.remove(layer_table[i])
 
         assert len(swap_in_page_indices) <= len(swap_out_indices), f"{len(swap_in_page_indices)} pages to swap in, {len(swap_out_indices)} pages to swap out"
-        for ind, swap_in_page_ind in zip(swap_out_indices, swap_in_page_indices):
-            # 将 swap_in_page 的内容写入到 GPU KV cache 中
-            # NOTE: 之前所有 block 相关的下标均为每个序列单独的 0, 1, 2 ...。这里需要根据每个序列的块表 block_ids 来将下标转化为全局 block id
-            swap_in_page(cls, cpu_block_id=req_cpu_block_id[swap_in_page_ind], gpu_block_id=req_block_id[ind])
-            # 更新 layer_table
-            layer_table[ind] = swap_in_page_ind
+        with benchmark.time_recall():
+            for ind, swap_in_page_ind in zip(swap_out_indices, swap_in_page_indices):
+                # 将 swap_in_page 的内容写入到 GPU KV cache 中
+                # NOTE: 之前所有 block 相关的下标均为每个序列单独的 0, 1, 2 ...。这里需要根据每个序列的块表 block_ids 来将下标转化为全局 block id
+                # TODO: NOTE: 这里采用的是同步复制(而非异步)
+                swap_in_page(cls, cpu_block_id=req_cpu_block_id[swap_in_page_ind], gpu_block_id=req_block_id[ind])
+                # 更新 layer_table
+                layer_table[ind] = swap_in_page_ind
         
         logger.debug(f"layer{cls.layer_index} req{req_id}: layer_table = {layer_table} | swap in {swap_in_page_indices}, swap out {swap_out_indices}. ")
 
@@ -551,35 +557,45 @@ def unified_attention_with_output(
     self = forward_context.no_compile_layers[layer_name]
     kv_cache = self.kv_cache[forward_context.virtual_engine]
 
-    # [Arkvale] 核心逻辑
-    # 假设 attn_metadata 的类型为 FlashAttentionMetadata
     from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
     if isinstance(attn_metadata, FlashAttentionMetadata) and \
-            attn_metadata.arkvale_decode_tokens is not None:
-        assert isinstance(self, Attention)
-        assert self.kv_cache_cpu is not None and self.layer_tables is not None and self.digests is not None
-        arkvale_query = query[attn_metadata.arkvale_decode_tokens]  # 获取处于 arkvale decode 阶段的 query [num_queries, num_q_heads, head_size]
-        assert len(arkvale_query) == len(attn_metadata.arkvale_req_ids)
+                attn_metadata.arkvale_decode_tokens is not None:
+        # [Arkvale] 开始基准测试跟踪
+        layer_idx = getattr(self, 'layer_index', None)
+        benchmark.start_token_benchmark(layer_idx)
+        try:
+            # [Arkvale] 核心逻辑
+            # 假设 attn_metadata 的类型为 FlashAttentionMetadata
+            assert isinstance(self, Attention)
+            assert self.kv_cache_cpu is not None and self.layer_tables is not None and self.digests is not None
+            arkvale_query = query[attn_metadata.arkvale_decode_tokens]  # 获取处于 arkvale decode 阶段的 query [num_queries, num_q_heads, head_size]
+            assert len(arkvale_query) == len(attn_metadata.arkvale_req_ids)
 
-        # 计算重要性得分
-        # NOTE: 每个 query 属于不同的 req_id, digest 也不同
-        arkvale_scores = calculate_arkvale_scores(self, attn_metadata, arkvale_query)  # list[Tensor]
+            # 计算重要性得分
+            # NOTE: 每个 query 属于不同的 req_id, digest 也不同
+            arkvale_scores = calculate_arkvale_scores(self, attn_metadata, arkvale_query)  # list[Tensor]
 
-        # 根据重要性得分交换 arkvale 页面
-        swap_arkvale_pages(self, attn_metadata, arkvale_scores)  # NOTE: 需要忽略 sink pages 和 win pages
+            # 根据重要性得分交换 arkvale 页面
+            swap_arkvale_pages(self, attn_metadata, arkvale_scores)  # NOTE: 需要忽略 sink pages 和 win pages
 
-        # NOTE: 这里没有"篡改" FlashAttentionMetadata, 而是在 _prepare_inputs() 中修改了 attn_metadata, 使其符合 arkvale 的需要
+            # NOTE: 这里没有"篡改" FlashAttentionMetadata, 而是在 _prepare_inputs() 中修改了 attn_metadata, 使其符合 arkvale 的需要
 
-    self.impl.forward(self,
-                      query,
-                      key,
-                      value,
-                      kv_cache,
-                      attn_metadata,
-                      output=output,
-                      output_scale=output_scale)
+            # 注意力计算
+            with benchmark.time_attn():
+                self.impl.forward(self,
+                                query,
+                                key,
+                                value,
+                                kv_cache,
+                                attn_metadata,
+                                output=output,
+                                output_scale=output_scale)
 
-    maybe_save_kv_layer_to_connector(layer_name, kv_cache)
+            maybe_save_kv_layer_to_connector(layer_name, kv_cache)
+        
+        finally:
+            # [Arkvale] 结束基准测试跟踪
+            benchmark.finish_token_benchmark()
 
 
 def unified_attention_with_output_fake(
