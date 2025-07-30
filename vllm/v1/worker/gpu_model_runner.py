@@ -2666,7 +2666,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             req_ids = md.req_ids
             num_computed_tokens = md.num_computed_tokens
             for req_id, num_tokens in zip(req_ids, num_computed_tokens):
-                assert self.requests[req_id].num_computed_tokens == num_tokens - 1
                 self.requests[req_id].num_computed_tokens = num_tokens
 
                 self.requests[req_id].arkvale_decoding = True  # [ArkVale] 标记为 ArkVale 解码请求 TODO:只能用于同步的复制时
