@@ -396,7 +396,7 @@ class Scheduler(SchedulerInterface):
 
                     if preempted_req_index < req_index:
                         req_index -= 1
-                    assert req_index == self.running.index(request)
+                    assert preempted_req == request or req_index == self.running.index(request)
 
                     self.kv_cache_manager.free(preempted_req)   # 释放被抢占的请求占用的 KV 块【v1 版本的 vllm 没有实现 SWAP】
                     preempted_req.status = RequestStatus.PREEMPTED
