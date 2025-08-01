@@ -13,6 +13,9 @@ class CPUCacheManager:
         self.enable_caching = enable_caching
         self.enable_kv_cache_events = enable_kv_cache_events
 
+        logger.info(f"CPUCacheManager 初始化: num_cpu_blocks={num_cpu_blocks}, block_size={block_size}, "
+                    f"enable_caching={enable_caching}, enable_kv_cache_events={enable_kv_cache_events}")
+
         self.block_pool = BlockPool(num_cpu_blocks, enable_caching, enable_kv_cache_events)
         self.req_to_blocks: defaultdict[str,
                                         list[KVCacheBlock]] = defaultdict(list)
