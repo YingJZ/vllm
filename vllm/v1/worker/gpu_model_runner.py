@@ -2607,27 +2607,43 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         """
         [ArkVale] 为已经完成 prefill 阶段的 req 产生 digest
         NOTE: 只有完整的块对才能产生 digest
+        现在在独立的 CUDA stream 中执行，与 swap 操作并行
         """
+        if not reqs_to_swap_out:
+            return
+            
         num_layers = len(self.kv_caches)
         _, num_blocks, block_size, num_kv_heads, head_size = self.kv_caches[0].shape
         digest_shape = (num_layers, 2, self.digest_max_num_blocks, num_kv_heads, head_size)
 
-        with record_function("digest_memory_allocation"):
-            for req_id, block_pairs in reqs_to_swap_out.items():
-                # 分配 digest 空间，使用与模型参数相同的数据类型
-                self.digests[req_id] = torch.zeros(digest_shape, dtype=self.dtype, device=self.device)
+        # 在 digest stream 中执行所有 digest 相关操作
+        with torch.cuda.stream(self.digest_stream):
+            with record_function("digest_memory_allocation"):
+                for req_id, block_pairs in reqs_to_swap_out.items():
+                    # 分配 digest 空间，使用与模型参数相同的数据类型
+                    self.digests[req_id] = torch.zeros(digest_shape, dtype=self.dtype, device=self.device)
+            
+            with record_function("digest_computation"):
+                for req_id, block_pairs in reqs_to_swap_out.items():
+                    # 计算 digest
+                    calc_digest(
+                        kv_caches=self.kv_caches,
+                        block_ids=self.requests[req_id].block_ids[0],  # 鬼知道为啥 block_ids 是 tuple[list[int], ...]
+                        seq_len=self.requests[req_id].num_computed_tokens, 
+                        digest=self.digests[req_id]
+                    )
         
-        with record_function("digest_computation"):
-            for req_id, block_pairs in reqs_to_swap_out.items():
-                # 计算 digest
-                calc_digest(
-                    kv_caches=self.kv_caches,
-                    block_ids=self.requests[req_id].block_ids[0],  # 鬼知道为啥 block_ids 是 tuple[list[int], ...]
-                    seq_len=self.requests[req_id].num_computed_tokens, 
-                    digest=self.digests[req_id]
-                )
+        # 记录 digest stream 的事件，用于后续同步
+        digest_event = torch.cuda.Event()
+        digest_event.record(self.digest_stream)
+        self.digest_events = getattr(self, 'digest_events', {})
+        
+        # 为这批请求记录 digest 完成事件
+        for req_id in reqs_to_swap_out.keys():
+            self.digest_events[req_id] = digest_event
         
         if not self.digests_binded:
+            # digest 绑定不需要在 stream 中执行，可以在默认流中进行
             self._bind_digests(self.compilation_config.static_forward_context)
             self.digests_binded = True
 
@@ -2697,11 +2713,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
                 assert req_id not in self.input_batch._req_ids, f"ArkVale swap out 阶段的请求不应该出现在 input_batch 中 (req_id={req_id})"
 
-            # [ArkVale] 异步 swap out (注意这里先启动异步的复制，再计算 digest，使异步复制过程和计算 digest 的过程能 overlap)
-            with record_function("arkvale_swap_out_async"):
+            # [ArkVale] 并行启动 swap 和 digest 操作
+            # 异步 swap out 和 digest 计算可以并行进行，提高效率
+            with record_function("arkvale_parallel_swap_and_digest"):
+                # 先启动异步的 KV cache 复制
                 self._swap_out_kv_caches_async(scheduler_output.reqs_to_swap_out, force_sync=self.force_sync_swap)
-            with record_function("arkvale_generate_digests"):
-                self._generate_digests(scheduler_output.reqs_to_swap_out)
+                # 立即启动 digest 计算（在独立的 stream 中）
+                self._generate_dig  ests(scheduler_output.reqs_to_swap_out)
                 
             self._init_layer_table(scheduler_output.reqs_to_swap_out.keys())
         
@@ -2717,13 +2735,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             for req_id, cpu_block_id in scheduler_output.arkvale_req_new_blocks:
                 gpu_block_id = self.requests[req_id].block_ids[0][-1]
 
-                # 计算 digest
-                calc_digest_single_block(
-                    kv_caches=self.kv_caches,
-                    block_id=gpu_block_id,
-                    digests=self.digests[req_id],
-                    num_computed_tokens=self.requests[req_id].num_computed_tokens,
-                )
+                # 在 digest stream 中计算 digest
+                with torch.cuda.stream(self.digest_stream):
+                    calc_digest_single_block(
+                        kv_caches=self.kv_caches,
+                        block_id=gpu_block_id,
+                        digests=self.digests[req_id],
+                        num_computed_tokens=self.requests[req_id].num_computed_tokens,
+                    )
 
                 # 数据 GPU->CPU 同步
                 for kv_cache, kv_cache_cpu in zip(self.kv_caches, self.kv_caches_cpu):
@@ -3057,7 +3076,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_streams = 4
         self.kv_swap_streams = [torch.cuda.Stream() for _ in range(num_streams)]
         self.sync_stream = torch.cuda.Stream()
-        logger.info(f"[ArkVale] 初始化了 {num_streams} 个复制 streams + 1 个同步 stream")
+        self.digest_stream = torch.cuda.Stream()  # [ArkVale] 专门用于 digest 计算的 stream
+        logger.info(f"[ArkVale] 初始化了 {num_streams} 个复制 streams + 1 个同步 stream + 1 个 digest stream")
     
     def _adjust_stream_count_for_layers(self):
         """[ArkVale] 根据实际的层数调整 stream 数量（在 kv_cache 初始化后调用）"""
@@ -3083,6 +3103,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 swap_finished[req_id] = True
             self.pending_swap_operations.clear()
             logger.debug("[ArkVale] 已同步所有待完成的 swap 操作")
+        return swap_finished
+
+    def _sync_pending_digest_operations(self) -> None:
+        """[ArkVale] 同步所有待完成的 digest 操作"""
+        if hasattr(self, 'digest_stream'):
+            self.digest_stream.synchronize()
+            logger.debug("[ArkVale] 已同步所有待完成的 digest 操作")
+
+    def _sync_all_arkvale_operations(self) -> dict[str, bool]:
+        """[ArkVale] 同步所有 ArkVale 相关的异步操作（swap + digest）"""
+        swap_finished = self._sync_pending_swap_operations()
+        self._sync_pending_digest_operations()
         return swap_finished
 
     def set_swap_completion_callback(self, callback):
@@ -3150,11 +3182,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 completed_reqs.append(req_id)
                 del self.swap_events[req_id]
         
+        # 同时检查 digest 操作完成状态
+        digest_completed_reqs = []
+        if hasattr(self, 'digest_events'):
+            for req_id, event in list(self.digest_events.items()):
+                if event.query():  # 非阻塞检查事件是否完成
+                    digest_completed_reqs.append(req_id)
+                    del self.digest_events[req_id]
+                    logger.debug(f"[ArkVale] Digest 操作完成: {req_id}")
+        
         if completed_reqs:
             # 通过回调函数通知 scheduler
             assert self.swap_completion_callback, "swap 完成回调函数未设置!"
             self.swap_completion_callback(completed_reqs)
             logger.debug(f"[ArkVale] 通知 scheduler: {len(completed_reqs)} 个请求的 swap 已完成")
+        
+        if digest_completed_reqs:
+            logger.info(f"[ArkVale] Digest 计算完成的请求: {digest_completed_reqs}")
         
         return completed_reqs
     
