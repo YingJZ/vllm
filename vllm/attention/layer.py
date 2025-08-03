@@ -23,6 +23,7 @@ from vllm.platforms import _Backend, current_platform
 from vllm.utils import direct_register_custom_op
 from vllm.v1.attention.backends.utils import validate_kv_sharing_target
 from vllm.arkvale.config import ArkValeConfig
+from torch.profiler import profile, record_function, ProfilerActivity
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -563,10 +564,12 @@ def unified_attention_with_output(
 
         # 计算重要性得分
         # NOTE: 每个 query 属于不同的 req_id, digest 也不同
-        arkvale_scores = calculate_arkvale_scores(self, attn_metadata, arkvale_query)  # list[Tensor]
+        with record_function("calculate_arkvale_scores"):
+            arkvale_scores = calculate_arkvale_scores(self, attn_metadata, arkvale_query)  # list[Tensor]
 
         # 根据重要性得分交换 arkvale 页面
-        swap_arkvale_pages(self, attn_metadata, arkvale_scores)  # NOTE: 需要忽略 sink pages 和 win pages
+        with record_function("swap_arkvale_pages"):
+            swap_arkvale_pages(self, attn_metadata, arkvale_scores)  # NOTE: 需要忽略 sink pages 和 win pages
 
         # NOTE: 这里没有"篡改" FlashAttentionMetadata, 而是在 _prepare_inputs() 中修改了 attn_metadata, 使其符合 arkvale 的需要
 

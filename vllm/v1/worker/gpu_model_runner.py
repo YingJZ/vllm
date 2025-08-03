@@ -84,6 +84,8 @@ from .utils import (gather_mm_placeholders, initialize_kv_cache_for_kv_sharing,
 
 from vllm.model_executor.models.utils import extract_layer_index
 
+from vllm import _custom_ops as ops     # [ArkVale] 需要使用其中的 swap_block
+
 if TYPE_CHECKING:
     import xgrammar as xgr
     import xgrammar.kernels.apply_token_bitmask_inplace_torch_compile as xgr_torch_compile  # noqa: E501
@@ -355,7 +357,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.sync_stream = None  # 用于同步各层复制完成的专用 stream
         
         # [ArkVale] Profiler 配置
-        self.enable_profiling = os.environ.get("VLLM_ENABLE_ARKVALE_PROFILING")
+        self.enable_profiling = os.environ.get("VLLM_ENABLE_ARKVALE_PROFILING", "false").lower() == "true"
         self.profiler_output_dir = os.environ.get("VLLM_ARKVALE_PROFILER_OUTPUT_DIR", "/tmp/arkvale_profiler")
         self.profiler_instance = None  # 持久化的 profiler 实例
         self.profiler_step_count = 0   # 跟踪 profiling 的步骤数
@@ -364,6 +366,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # [ArkVale] Swap 行为配置
         self.force_sync_swap = os.environ.get("VLLM_ARKVALE_FORCE_SYNC_SWAP", "false").lower() == "true"
         
+        if self.enable_profiling:
+            logger.info(
+                f"ArkVale profiling enabled. Output directory: {self.profiler_output_dir}, "
+                f"Max steps: {self.profiler_max_steps}"
+            )
+
         self._init_kv_swap_streams()
 
     def _may_reorder_batch(self, scheduler_output: "SchedulerOutput") -> None:
@@ -2429,9 +2437,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                       self.compilation_config.static_forward_context,
                       self.kv_caches)
 
-        # [ArkVale] 根据实际层数调整 CUDA stream 数量
-        self._adjust_stream_count_for_layers()
-
         # [Arkvale] 初始化 layer_name -> kv_cache 中的 index 的映射关系
         index2name = defaultdict(list)
         for layer_name in kv_caches:
@@ -2572,7 +2577,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def _swap_out_kv_caches(self, reqs_to_swap_out: dict[str, list[tuple[int, int]]]) -> None:
         """
         [ArkVale] 将 GPU 块复制到 CPU 块
-        [优化] 使用成员变量的 CUDA stream 并支持延迟同步，与模型 forward 并行
+        [优化] 使用单个 CUDA stream 并支持延迟同步，与 digest 计算并行
         """
         # 更新 self.requests 中的每个请求的 cpu_block_ids
         for req_id, block_pairs in reqs_to_swap_out.items():
@@ -2580,12 +2585,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             gpu_block_ids, cpu_block_ids = zip(*block_pairs)
             self.requests[req_id].cpu_block_ids = list(cpu_block_ids)
         
-        num_streams = len(self.kv_swap_streams)
+        # 使用单个流进行异步复制
+        swap_stream = self.kv_swap_streams[0]
         
-        # 异步复制不同层的 KV cache (不同层分配到不同的 CUDA stream)
-        for layer_idx, (kv_cache, kv_cache_cpu) in enumerate(zip(self.kv_caches, self.kv_caches_cpu)):
-            stream_idx = layer_idx % num_streams
-            with torch.cuda.stream(self.kv_swap_streams[stream_idx]):
+        # 异步复制所有层的 KV cache
+        with torch.cuda.stream(swap_stream):
+            for kv_cache, kv_cache_cpu in zip(self.kv_caches, self.kv_caches_cpu):
                 for req_id, block_pairs in reqs_to_swap_out.items():
                     for gpu_block_id, cpu_block_id in block_pairs:
                         kv_cache_cpu[:, cpu_block_id].copy_(
@@ -2719,7 +2724,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # 先启动异步的 KV cache 复制
                 self._swap_out_kv_caches_async(scheduler_output.reqs_to_swap_out, force_sync=self.force_sync_swap)
                 # 立即启动 digest 计算（在独立的 stream 中）
-                self._generate_dig  ests(scheduler_output.reqs_to_swap_out)
+                self._generate_digests(scheduler_output.reqs_to_swap_out)
                 
             self._init_layer_table(scheduler_output.reqs_to_swap_out.keys())
         
@@ -3072,33 +3077,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         return attn_page_size
 
     def _init_kv_swap_streams(self):
-        """[ArkVale] 初始化 CUDA stream pool 用于 KV cache 异步操作"""
-        num_streams = 4
-        self.kv_swap_streams = [torch.cuda.Stream() for _ in range(num_streams)]
+        """[ArkVale] 初始化 CUDA stream 用于 KV cache 异步操作"""
+        self.kv_swap_streams = [torch.cuda.Stream()]  # 只使用一个流
         self.sync_stream = torch.cuda.Stream()
         self.digest_stream = torch.cuda.Stream()  # [ArkVale] 专门用于 digest 计算的 stream
-        logger.info(f"[ArkVale] 初始化了 {num_streams} 个复制 streams + 1 个同步 stream + 1 个 digest stream")
-    
-    def _adjust_stream_count_for_layers(self):
-        """[ArkVale] 根据实际的层数调整 stream 数量（在 kv_cache 初始化后调用）"""
-        if hasattr(self, 'kv_caches') and self.kv_caches:
-            # 清理旧的 streams
-            for stream in self.kv_swap_streams:
-                del stream
-            if not self.sync_stream:
-                self.sync_stream = torch.cuda.Stream()
-            
-            num_layers = len(self.kv_caches)
-            optimal_streams = min(8, max(2, num_layers))
-            self.kv_swap_streams = [torch.cuda.Stream() for _ in range(optimal_streams)]
-            logger.info(f"[ArkVale] 根据 {num_layers} 层调整为 {optimal_streams} 个复制 streams + 1 个同步 stream")
+        logger.info("[ArkVale] 初始化了 1 个复制 stream + 1 个同步 stream + 1 个 digest stream")
     
     def _sync_pending_swap_operations(self) -> dict[str, bool]:
         """[ArkVale] 同步所有待完成的 swap 操作"""
         swap_finished: dict[str, bool] = dict()
         if self.pending_swap_operations:
-            for stream in self.kv_swap_streams:
-                stream.synchronize()
+            self.kv_swap_streams[0].synchronize()  # 只同步单个流
             for req_id in self.pending_swap_operations:
                 swap_finished[req_id] = True
             self.pending_swap_operations.clear()
@@ -3121,11 +3110,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         """[ArkVale] 设置 swap 完成回调函数"""
         self.swap_completion_callback = callback
         logger.debug("[ArkVale] swap 完成回调函数已设置")
-    
+
     def _swap_out_kv_caches_async(self, reqs_to_swap_out: dict[str, list[tuple[int, int]]], 
                                   force_sync: bool = False) -> None:
         """
-        [ArkVale] 异步版本：启动 GPU->CPU 复制，使用 CUDA events 跟踪完成状态
+        [ArkVale] 异步版本：启动 GPU->CPU 复制，使用 swap_blocks 和单个流实现高效复制
         
         Args:
             reqs_to_swap_out: 要 swap 的请求及其块对映射
@@ -3136,33 +3125,41 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             gpu_block_ids, cpu_block_ids = zip(*block_pairs)
             self.requests[req_id].cpu_block_ids = list(cpu_block_ids)
 
-        num_streams = len(self.kv_swap_streams)
+        # 收集所有的块对映射
+        all_block_pairs = []
+        for block_pairs in reqs_to_swap_out.values():
+            all_block_pairs.extend(block_pairs)
         
-        # 在各个 stream 中启动所有层的异步复制
+        if not all_block_pairs:
+            return
+        
+        # 构建 block_mapping 张量 [num_pairs, 2]，第一列是源块号，第二列是目标块号
+        # 对于 swap out，GPU 块是源，CPU 块是目标
+        block_mapping = torch.tensor(all_block_pairs, dtype=torch.int64, device='cpu')
+        
+        # 使用单个流进行异步复制
+        swap_stream = self.kv_swap_streams[0]  # 只使用第一个流
+        
         with record_function("swap_async_copy_launch"):
-            for layer_idx, (kv_cache, kv_cache_cpu) in enumerate(zip(self.kv_caches, self.kv_caches_cpu)):
-                stream_idx = layer_idx % num_streams
-                with torch.cuda.stream(self.kv_swap_streams[stream_idx]):
-                    for req_id, block_pairs in reqs_to_swap_out.items():
-                        for gpu_block_id, cpu_block_id in block_pairs:
-                            kv_cache_cpu[:, cpu_block_id].copy_(
-                                kv_cache[:, gpu_block_id], 
-                                non_blocking=True
-                            )
+            with torch.cuda.stream(swap_stream):
+                # 对每一层的 KV cache 执行 swap_blocks
+                for kv_cache, kv_cache_cpu in zip(self.kv_caches, self.kv_caches_cpu):
+                    # kv_cache 形状: [2, num_blocks, ...]，其中 [0] 是 key cache，[1] 是 value cache
+                    # 分别对 key 和 value cache 执行 swap
+                    ops.swap_blocks(kv_cache[0], kv_cache_cpu[0], block_mapping)
+                    ops.swap_blocks(kv_cache[1], kv_cache_cpu[1], block_mapping)
         
         if force_sync:
-            # 强制同步模式：等待所有复制完成
+            # 强制同步模式：等待复制完成
             with record_function("swap_force_sync"):
-                for copy_stream in self.kv_swap_streams:
-                    copy_stream.synchronize()
+                swap_stream.synchronize()
                 logger.debug(f"[ArkVale] 已同步完成 {len(reqs_to_swap_out)} 个请求的 swap 操作")
         else:
             # 异步模式：使用事件跟踪完成状态，允许跨轮完成
             with record_function("swap_async_event_setup"):
                 with torch.cuda.stream(self.sync_stream):
-                    # 等待所有复制 stream 完成
-                    for copy_stream in self.kv_swap_streams:
-                        self.sync_stream.wait_stream(copy_stream)
+                    # 等待 swap 流完成
+                    self.sync_stream.wait_stream(swap_stream)
                     
                     # 为每个请求创建并记录独立的完成事件
                     for req_id in reqs_to_swap_out.keys():
@@ -3198,7 +3195,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             logger.debug(f"[ArkVale] 通知 scheduler: {len(completed_reqs)} 个请求的 swap 已完成")
         
         if digest_completed_reqs:
-            logger.info(f"[ArkVale] Digest 计算完成的请求: {digest_completed_reqs}")
+            logger.debug(f"[ArkVale] Digest 计算完成的请求: {digest_completed_reqs}")
         
         return completed_reqs
     
@@ -3249,95 +3246,3 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # 重置计数器以便下次 profiling
         self.profiler_step_count = 0
     
-    def analyze_overlap_summary(self, profiler_output_dir: Optional[str] = None):
-        """
-        [ArkVale] 分析 profiler 输出，提供 overlap 分析摘要
-        
-        Args:
-            profiler_output_dir: profiler 输出目录，如果为 None 则使用默认目录
-        """
-        if profiler_output_dir is None:
-            profiler_output_dir = self.profiler_output_dir
-        
-        import glob
-        import json
-        
-        # 查找最新的 trace 文件
-        trace_files = glob.glob(f"{profiler_output_dir}/arkvale_overlap_trace_*.json")
-        if not trace_files:
-            logger.warning(f"[ArkVale] 未找到 profiler trace 文件在 {profiler_output_dir}")
-            return
-        
-        latest_trace = max(trace_files)
-        logger.info(f"[ArkVale] 分析 trace 文件: {latest_trace}")
-        
-        with open(latest_trace, 'r') as f:
-            trace_data = json.load(f)
-        
-        # 分析关键事件的时间
-        events = trace_data.get('traceEvents', [])
-        
-        swap_events = []
-        digest_events = []
-        model_forward_events = []
-        
-        for event in events:
-            if event.get('cat') == 'python_function' or event.get('cat') == 'kernel':
-                name = event.get('name', '')
-                if 'arkvale_swap_out_async' in name or 'swap_async' in name:
-                    swap_events.append(event)
-                elif 'arkvale_generate_digests' in name or 'digest' in name:
-                    digest_events.append(event)
-                elif 'model_forward' in name:
-                    model_forward_events.append(event)
-        
-        logger.info(f"[ArkVale] 找到 {len(swap_events)} 个 swap 事件")
-        logger.info(f"[ArkVale] 找到 {len(digest_events)} 个 digest 事件") 
-        logger.info(f"[ArkVale] 找到 {len(model_forward_events)} 个 model_forward 事件")
-        
-        # 计算时间重叠
-        def calculate_overlap(events1, events2):
-            """计算两组事件的时间重叠"""
-            overlaps = []
-            for e1 in events1:
-                if e1.get('ph') == 'X':  # Complete events
-                    start1 = e1.get('ts', 0)
-                    dur1 = e1.get('dur', 0)
-                    end1 = start1 + dur1
-                    
-                    for e2 in events2:
-                        if e2.get('ph') == 'X':
-                            start2 = e2.get('ts', 0)
-                            dur2 = e2.get('dur', 0)
-                            end2 = start2 + dur2
-                            
-                            # 计算重叠
-                            overlap_start = max(start1, start2)
-                            overlap_end = min(end1, end2)
-                            if overlap_end > overlap_start:
-                                overlap_duration = overlap_end - overlap_start
-                                overlaps.append({
-                                    'overlap_duration': overlap_duration,
-                                    'e1_duration': dur1,
-                                    'e2_duration': dur2,
-                                    'overlap_percentage': overlap_duration / max(dur1, dur2) * 100
-                                })
-            return overlaps
-        
-        # 分析 swap 和 digest 的重叠
-        swap_digest_overlaps = calculate_overlap(swap_events, digest_events)
-        if swap_digest_overlaps:
-            avg_overlap = sum(o['overlap_percentage'] for o in swap_digest_overlaps) / len(swap_digest_overlaps)
-            logger.info(f"[ArkVale] Swap 和 Digest 平均重叠率: {avg_overlap:.2f}%")
-        
-        # 分析 swap 和 model_forward 的重叠
-        swap_model_overlaps = calculate_overlap(swap_events, model_forward_events)
-        if swap_model_overlaps:
-            avg_overlap = sum(o['overlap_percentage'] for o in swap_model_overlaps) / len(swap_model_overlaps)
-            logger.info(f"[ArkVale] Swap 和 Model Forward 平均重叠率: {avg_overlap:.2f}%")
-        
-        # 分析 digest 和 model_forward 的重叠
-        digest_model_overlaps = calculate_overlap(digest_events, model_forward_events)
-        if digest_model_overlaps:
-            avg_overlap = sum(o['overlap_percentage'] for o in digest_model_overlaps) / len(digest_model_overlaps)
-            logger.info(f"[ArkVale] Digest 和 Model Forward 平均重叠率: {avg_overlap:.2f}%")
