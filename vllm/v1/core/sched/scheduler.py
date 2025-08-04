@@ -1219,6 +1219,7 @@ class Scheduler(SchedulerInterface):
         assert request.is_finished()
         self.kv_cache_manager.free(request)
         self.kv_cache_manager.free_block_hashes(request)
+        self.cpu_cache_manager.free(request.request_id)    # [ArkVale] 请求完成后，释放 CPU 块
         del self.requests[request.request_id]
 
     def get_num_unfinished_requests(self) -> int:
