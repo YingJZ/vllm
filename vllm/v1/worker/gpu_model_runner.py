@@ -348,8 +348,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # 具体在 `_update_states` 函数的开头处理
 
         # [ArkVale] 初始化 CUDA stream pool 用于异步 KV cache 操作
-        self.kv_swap_streams = []
-        self.pending_swap_operations = []  # 存储未完成的swap操作，用于延迟同步
+        self.kv_swap_streams: list[torch.cuda.Stream] = []
+        self.pending_swap_operations = []  # 存储未完成的swap操作，用于延迟同步(仅在同步 swap 时使用)
+
+        self.block_swap_events = {}  # req_id -> cuda_event 用于单个 block 的异步复制控制
         
         # [ArkVale] CUDA Events 异步控制
         self.swap_events = {}  # req_id -> cuda_event
@@ -2731,39 +2733,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # [ArkVale] 在模型执行前检查是否有 swap 操作完成
         self._check_and_notify_swap_completion()
         
-        # [ArkVale] 如果本批次有需要分配新的 CPU block 的请求，则:
-        # 1. 将这个块从GPU备份到CPU 
-        # 2. 计算 digest
-        # 3. 更新 layer_table，对 win page 的数据进行平移 [TODO] NOTE: 暂未实现，不实现 win page 了
-        #    不实现 win page 的话只需要更新 layer_table 中最后一列即可（同时清空对应的 GPU block）
-        if scheduler_output.arkvale_req_new_blocks:
-            for req_id, cpu_block_id in scheduler_output.arkvale_req_new_blocks:
-                gpu_block_id = self.requests[req_id].block_ids[0][-1]
-
-                # 在 digest stream 中计算 digest
-                with torch.cuda.stream(self.digest_stream):
-                    calc_digest_single_block(
-                        kv_caches=self.kv_caches,
-                        block_id=gpu_block_id,
-                        digests=self.digests[req_id],
-                        num_computed_tokens=self.requests[req_id].num_computed_tokens,
-                    )
-
-                # 数据 GPU->CPU 同步
-                for kv_cache, kv_cache_cpu in zip(self.kv_caches, self.kv_caches_cpu):
-                    kv_cache_cpu[:, cpu_block_id].copy_(kv_cache[:, gpu_block_id], non_blocking=True)
-
-                # 清空最后一个 GPU block 的值
-                for kv_cache in self.kv_caches:
-                    kv_cache[:, gpu_block_id].zero_()
-                
-                # 更新最后一列 layer_table
-                num_blocks = self.requests[req_id].num_computed_tokens // self.cache_config.block_size
-                self.layer_tables[req_id][:, -1] = num_blocks - 1
-
-                # 更新 requests 中的 block_ids
-                self.requests[req_id].cpu_block_ids.append(cpu_block_id)
-
         # 2. 如果本批次没有需要推理的token，直接返回空结果或仅做KV迁移
         if not scheduler_output.total_num_scheduled_tokens:
             if not has_kv_transfer_group():
@@ -2838,6 +2807,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.profiler_step_count < self.profiler_max_steps and \
                 self.profiler_instance is not None:
             self.profiler_step_count += 1
+
+        # [ArkVale] 在开始推理前，需要确保本轮需要用到的 digest 已经计算完成
+        if self.block_swap_events:
+            for req_id, event in self.block_swap_events.items():
+                event.synchronize()
 
         with set_forward_context(
                 attn_metadata,  # 包含了 slot mapping 信息
@@ -2986,6 +2960,42 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             req_id = self.input_batch.req_ids[req_idx]
             req_state = self.requests[req_id]
             req_state.output_token_ids.extend(sampled_ids)
+
+        # [ArkVale] 如果本批次有需要分配新的 CPU block 的请求，则:
+        # 1. 将这个块从GPU备份到CPU 
+        # 2. 计算 digest
+        # 3. 更新 layer_table，对 win page 的数据进行平移 [TODO] NOTE: 暂未实现 win page
+        #    不实现 win page 的话只需要更新 layer_table 中最后一列即可（同时清空对应的 GPU block）
+        if scheduler_output.arkvale_req_new_blocks:
+            for req_id, cpu_block_id in scheduler_output.arkvale_req_new_blocks:
+                gpu_block_id = self.requests[req_id].block_ids[0][-1]
+
+                # 在 digest stream 中计算 digest
+                with torch.cuda.stream(self.digest_stream):
+                    calc_digest_single_block(
+                        kv_caches=self.kv_caches,
+                        block_id=gpu_block_id,
+                        digests=self.digests[req_id],
+                        num_computed_tokens=self.requests[req_id].num_computed_tokens,
+                    )
+
+                # 数据 GPU->CPU 同步
+                with torch.cuda.stream(self.kv_swap_streams[0]):
+                    block_mapping = torch.tensor([[gpu_block_id, cpu_block_id]])
+                    for kv_cache, kv_cache_cpu in zip(self.kv_caches, self.kv_caches_cpu):
+                        # kv_cache_cpu[:, cpu_block_id].copy_(kv_cache[:, gpu_block_id], non_blocking=True)
+                        ops.swap_blocks(kv_cache[0], kv_cache_cpu[0], block_mapping)
+                        ops.swap_blocks(kv_cache[1], kv_cache_cpu[1], block_mapping)
+
+                self.block_swap_events[req_id] = torch.cuda.Event()
+                self.block_swap_events[req_id].record(self.kv_swap_streams[0])  # 记录 swap 完成事件
+
+                # 更新最后一列 layer_table
+                num_blocks = self.requests[req_id].num_computed_tokens // self.cache_config.block_size
+                self.layer_tables[req_id][:, -1] = num_blocks - 1
+
+                # 更新 requests 中的 block_ids
+                self.requests[req_id].cpu_block_ids.append(cpu_block_id)
 
         # 23. 处理speculative decoding的draft token
         if not self.speculative_config:
