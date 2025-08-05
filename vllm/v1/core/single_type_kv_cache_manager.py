@@ -182,26 +182,28 @@ class SingleTypeKVCacheManager(ABC):
         self, request_id: str, page_budgets: int, n_sink_pages: int,
         n_win_pages: int) -> tuple[list[KVCacheBlock], ...]:
         """ 
-            [ArkVale] 1. 保留 request 的前 n_sink_pages 和后 n_win_pages + 1 个 block, 释放其余块
-                      2. 申请中间的块
+            [ArkVale] 准备 request 的 block 以便于 decode 阶段
+                保留 request 的前 page_budgets - 1 个 block 和最后一个 block
+            
+            # NOTE: 以下为已经[废弃]的原实现方式
+            # [ArkVale] 1. 保留 request 的前 n_sink_pages 和后 n_win_pages + 1 个 block, 释放其余块
+            #          2. 申请中间的块
         """
+        assert n_win_pages == 0, "当前实现不支持 win pages, 请将 n_win_pages 设置为 0"
+
+        original_block_ids = [block.block_id for block in self.req_to_blocks[request_id]]
+
         # 释放不需要的块
         req_blocks = self.req_to_blocks[request_id]
-        blocks_to_free = req_blocks[n_sink_pages:-n_win_pages - 1]
+        blocks_to_free = req_blocks[page_budgets - 1 : -1]
         ordered_blocks = reversed(blocks_to_free)
         self.block_pool.free_blocks(ordered_blocks)
 
-        # 分配新的块
-        num_new_blocks = page_budgets - n_sink_pages - n_win_pages - 1
-        assert num_new_blocks >= 0
-        new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
-
         # 拼接 self.req_to_blocks
-        self.req_to_blocks[request_id] = req_blocks[:n_sink_pages] + new_blocks + req_blocks[-n_win_pages - 1:]
+        self.req_to_blocks[request_id] = req_blocks[:page_budgets - 1] + req_blocks[-1:]
         self.num_cached_block[request_id] = page_budgets
 
         # 调试输出
-        original_block_ids = [block.block_id for block in req_blocks]
         new_block_ids = [block.block_id for block in self.req_to_blocks[request_id]]
         logger.debug(
             f"Request {request_id} prepared for decoding: "

@@ -2666,21 +2666,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def _init_layer_table(self, req_ids: set[str]) -> None:
         """
         [ArkVale] 初始化 layer_table
+        NOTE: 这里 layer_table 的初值要与 single_type_kv_cache_manager.py 的 prepare_for_decoding() 函数的行为保持一致
         NOTE: 假设最后一个 block 始终保留
         """
         num_layers = len(self.kv_caches)
         for req_id in req_ids:
             if req_id not in self.layer_tables:
-                # 分配 layer_table 空间, 所有值默认为 -1
-                self.layer_tables[req_id] = torch.full((num_layers, self.arkvale_config.page_budget), -1)
-
-                # 初始化 layer_table 的前 n_sink_pages 列为 0, 1, ..., n_sink_pages-1
-                self.layer_tables[req_id][:, :self.arkvale_config.n_sink_pages] = torch.arange(self.arkvale_config.n_sink_pages)
-
-                # 初始化 layer_table 的最后 n_win_pages + 1 列
+                # 设置 layer_table 前 page_budget-1 列为 0,1,2,...,page_budget-2
+                # 使用clone()创建一个新的内存副本，避免共享内存问题
+                self.layer_tables[req_id] = torch.arange(self.arkvale_config.page_budget - 1).expand(num_layers, -1).clone()
+                # 设置最后一列为 num_blocks-1
                 num_blocks = len(self.requests[req_id].block_ids[0])
-                for idx in range(0, self.arkvale_config.n_win_pages + 1):
-                    self.layer_tables[req_id][:, -1 - idx] = num_blocks - 1 - idx
+                self.layer_tables[req_id][:, -1] = num_blocks - 1
             else:
                 logger.error(f"Layer table for request {req_id} already exists, skipping initialization.")
         
@@ -2693,9 +2690,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 break
         
         # 测试：输出任意一个 req 的 layer_table
-        if self.layer_tables:
+        if req_ids:
             # 输出任意一个 req 的 layer_table
-            sample_req_id = next(iter(self.layer_tables.keys()))
+            sample_req_id = next(iter(req_ids))
             logger.debug(f"layer_tables[{sample_req_id}]:")
             for layer_idx in range(self.layer_tables[sample_req_id].shape[0]):
                 logger.debug(f"  layer {layer_idx}: {self.layer_tables[sample_req_id][layer_idx].tolist()}")
