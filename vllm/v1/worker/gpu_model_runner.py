@@ -6,6 +6,8 @@ import copy
 import gc
 import time
 import weakref
+import threading
+import queue
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Optional, Union
 
@@ -357,6 +359,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.swap_events = {}  # req_id -> cuda_event
         self.swap_completion_callback = None  # 回调函数，由 scheduler 设置
         self.sync_stream = None  # 用于同步各层复制完成的专用 stream
+        
+        # [ArkVale] 后台线程同步支持
+        self._sync_queue = queue.Queue()  # 用于传递同步任务到后台线程
+        self._sync_thread = None
+        self._sync_thread_stop_event = threading.Event()
+        self._swap_lock = threading.Lock()  # 保护共享数据的锁
+        self._init_sync_thread()
         
         # [ArkVale] Profiler 配置
         self.enable_profiling = os.environ.get("VLLM_ENABLE_ARKVALE_PROFILING", "false").lower() == "true"
@@ -2809,9 +2818,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.profiler_step_count += 1
 
         # [ArkVale] 在开始推理前，需要确保本轮需要用到的 digest 已经计算完成
-        if self.block_swap_events:
-            for req_id, event in self.block_swap_events.items():
-                event.synchronize()
+        assert self._check_single_block_swap_completion(), "在模型前向之前，所有单块的 swap 操作必须完成"
 
         with set_forward_context(
                 attn_metadata,  # 包含了 slot mapping 信息
@@ -2970,6 +2977,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             for req_id, cpu_block_id in scheduler_output.arkvale_req_new_blocks:
                 gpu_block_id = self.requests[req_id].block_ids[0][-1]
 
+                # 将整个 swap 操作异步提交到后台线程执行
+                # 不再在主线程中执行 ops.swap_blocks，完全移到后台线程
+                self._submit_sync_task_async("execute_single_block_swap", (req_id, gpu_block_id, cpu_block_id))
+
                 # 在 digest stream 中计算 digest
                 with torch.cuda.stream(self.digest_stream):
                     calc_digest_single_block(
@@ -2978,17 +2989,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         digests=self.digests[req_id],
                         num_computed_tokens=self.requests[req_id].num_computed_tokens,
                     )
-
-                # 数据 GPU->CPU 同步
-                with torch.cuda.stream(self.kv_swap_streams[0]):
-                    block_mapping = torch.tensor([[gpu_block_id, cpu_block_id]])
-                    for kv_cache, kv_cache_cpu in zip(self.kv_caches, self.kv_caches_cpu):
-                        # kv_cache_cpu[:, cpu_block_id].copy_(kv_cache[:, gpu_block_id], non_blocking=True)
-                        ops.swap_blocks(kv_cache[0], kv_cache_cpu[0], block_mapping)
-                        ops.swap_blocks(kv_cache[1], kv_cache_cpu[1], block_mapping)
-
-                self.block_swap_events[req_id] = torch.cuda.Event()
-                self.block_swap_events[req_id].record(self.kv_swap_streams[0])  # 记录 swap 完成事件
 
                 # 更新最后一列 layer_table
                 num_blocks = self.requests[req_id].num_computed_tokens // self.cache_config.block_size
@@ -3092,6 +3092,103 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.sync_stream = torch.cuda.Stream()
         self.digest_stream = torch.cuda.Stream()  # [ArkVale] 专门用于 digest 计算的 stream
         logger.info("[ArkVale] 初始化了 1 个复制 stream + 1 个同步 stream + 1 个 digest stream")
+    
+    def _init_sync_thread(self):
+        """[ArkVale] 初始化后台同步线程"""
+        self._sync_thread = threading.Thread(
+            target=self._sync_thread_worker,
+            name="vllm-arkvale-sync",
+            daemon=True
+        )
+        self._sync_thread.start()
+        logger.info("[ArkVale] 后台同步线程已启动")
+    
+    def _sync_thread_worker(self):
+        """[ArkVale] 后台同步线程的工作函数"""
+        while not self._sync_thread_stop_event.is_set():
+            try:
+                # 从队列中获取同步任务，超时时间为0.1秒以便定期检查停止事件
+                task = self._sync_queue.get(timeout=0.1)
+                if task is None:  # 停止信号
+                    break
+                
+                # 执行同步任务
+                task_type, task_data = task
+                if task_type == "execute_single_block_swap":
+                    req_id, gpu_block_id, cpu_block_id = task_data
+                    try:
+                        with torch.cuda.stream(self.kv_swap_streams[0]):
+                            block_mapping = torch.tensor([[gpu_block_id, cpu_block_id]])
+                            for kv_cache, kv_cache_cpu in zip(self.kv_caches, self.kv_caches_cpu):
+                                ops.swap_blocks(kv_cache[0], kv_cache_cpu[0], block_mapping)
+                                ops.swap_blocks(kv_cache[1], kv_cache_cpu[1], block_mapping)
+                        
+                        swap_event = torch.cuda.Event()
+                        swap_event.record(self.kv_swap_streams[0])
+                        
+                        with self._swap_lock:
+                            self.block_swap_events[req_id] = swap_event
+                        
+                        logger.debug(f"[ArkVale] 后台线程: req {req_id} 的单块 swap 已提交，事件已记录")
+                    except Exception as e:
+                        logger.error(f"[ArkVale] 后台执行单块swap失败 (req {req_id}): {e}")
+                else:
+                    logger.error(f"[ArkVale] 未知的任务类型: {task_type}")
+                        
+                self._sync_queue.task_done()
+                
+            except queue.Empty:
+                continue  # 超时继续检查停止事件
+            except Exception as e:
+                logger.error(f"[ArkVale] 后台同步线程出错: {e}")
+                
+        logger.info("[ArkVale] 后台同步线程已退出")
+    
+    def _submit_sync_task_async(self, task_type: str, task_data):
+        """[ArkVale] 异步提交同步任务到后台线程"""
+        try:
+            self._sync_queue.put((task_type, task_data), block=False)
+        except queue.Full:
+            logger.warning(f"[ArkVale] 同步任务队列已满，跳过任务: {task_type}")
+    
+    def _check_single_block_swap_completion(self) -> bool:
+        """[ArkVale] 检查单块swap操作的完成状态（非阻塞）"""
+        all_completed = True
+        
+        # 线程安全地检查 block_swap_events 中的事件状态
+        with self._swap_lock:
+            for req_id, event in list(self.block_swap_events.items()):
+                if event.query():  # 非阻塞检查事件是否完成
+                    # completed_reqs.append(req_id)
+                    del self.block_swap_events[req_id]
+                else:
+                    all_completed = False
+        
+        # if completed_reqs:
+        #     logger.debug(f"[ArkVale] 检测到完成的单块 swap: {completed_reqs}")
+        
+        return all_completed
+    
+    def _get_sync_queue_status(self) -> dict:
+        """[ArkVale] 获取同步队列的状态信息"""
+        return {
+            "queue_size": self._sync_queue.qsize(),
+            "thread_alive": self._sync_thread.is_alive() if self._sync_thread else False,
+            "pending_block_swaps": len(self.block_swap_events),
+            "pending_swap_events": len(getattr(self, 'swap_events', {}))
+        }
+    
+    def _shutdown_sync_thread(self):
+        """[ArkVale] 停止后台同步线程"""
+        if self._sync_thread and self._sync_thread.is_alive():
+            # 发送停止信号
+            self._sync_thread_stop_event.set()
+            self._sync_queue.put(None)  # 发送停止任务
+            self._sync_thread.join(timeout=1.0)  # 等待线程退出
+            if self._sync_thread.is_alive():
+                logger.warning("[ArkVale] 后台同步线程在1秒内未能正常退出")
+            else:
+                logger.info("[ArkVale] 后台同步线程已正常退出")
     
     def _sync_pending_swap_operations(self) -> dict[str, bool]:
         """[ArkVale] 同步所有待完成的 swap 操作"""
@@ -3256,3 +3353,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # 重置计数器以便下次 profiling
         self.profiler_step_count = 0
     
+    def __del__(self):
+        """[ArkVale] 析构函数，确保后台线程正确关闭"""
+        try:
+            self._shutdown_sync_thread()
+        except Exception as e:
+            if hasattr(self, 'logger'):
+                logger.error(f"[ArkVale] 析构时关闭同步线程失败: {e}")
+    
+    def shutdown(self):
+        """[ArkVale] 显式关闭方法，可以在不需要该对象时调用"""
+        self._shutdown_sync_thread()
