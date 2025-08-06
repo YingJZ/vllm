@@ -1,5 +1,6 @@
 mycode/
 vllm/arkvale/*.bak
+arkvale_profiler/
 
 # ckpts
 ckpts/

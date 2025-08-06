@@ -13,10 +13,12 @@ class CPUCacheManager:
         self.enable_caching = enable_caching
         self.enable_kv_cache_events = enable_kv_cache_events
 
+        logger.info(f"CPUCacheManager 初始化: num_cpu_blocks={num_cpu_blocks}, block_size={block_size}, "
+                    f"enable_caching={enable_caching}, enable_kv_cache_events={enable_kv_cache_events}")
+
         self.block_pool = BlockPool(num_cpu_blocks, enable_caching, enable_kv_cache_events)
         self.req_to_blocks: defaultdict[str,
                                         list[KVCacheBlock]] = defaultdict(list)
-        self.num_cached_block: dict[str, int] = {}
 
     def allocate_new_blocks(self, request_id: str, num_tokens: int) -> list[KVCacheBlock]:
         """
@@ -33,3 +35,13 @@ class CPUCacheManager:
             req_blocks.extend(new_blocks)
             return new_blocks
     
+    def free(self, request_id: str):
+        """
+        释放 request_id 的所有 CPU 块
+        """
+        if request_id not in self.req_to_blocks:
+            return
+
+        blocks = self.req_to_blocks[request_id]
+        self.block_pool.free_blocks(blocks)
+        del self.req_to_blocks[request_id]

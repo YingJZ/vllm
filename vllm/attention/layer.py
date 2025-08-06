@@ -23,6 +23,7 @@ from vllm.platforms import _Backend, current_platform
 from vllm.utils import direct_register_custom_op
 from vllm.v1.attention.backends.utils import validate_kv_sharing_target
 from vllm.arkvale.config import ArkValeConfig
+from torch.profiler import profile, record_function, ProfilerActivity
 from vllm.arkvale import benchmark
 from vllm.logger import init_logger
 
@@ -486,8 +487,8 @@ def calculate_arkvale_scores(self: Attention, attn_metadata, arkvale_query: torc
 
 
 def swap_in_page(cls: Attention, cpu_block_id: int, gpu_block_id: int) -> None:
-    assert cls.kv_cache_cpu is not None, "CPU KV cache is not initialized"
-    logger.debug(f"swap in page CPU#{cpu_block_id} to GPU#{gpu_block_id}")
+    # assert cls.kv_cache_cpu is not None, "CPU KV cache is not initialized"
+    # logger.debug(f"swap in page CPU#{cpu_block_id} to GPU#{gpu_block_id}")
     cls.kv_cache[0][:, gpu_block_id].copy_(cls.kv_cache_cpu[0][:, cpu_block_id], non_blocking=True)
 
 
@@ -539,7 +540,7 @@ def swap_arkvale_pages(cls: Attention, attn_metadata: Any, arkvale_scores: list[
                 # 更新 layer_table
                 layer_table[ind] = swap_in_page_ind
         
-        logger.debug(f"layer{cls.layer_index} req{req_id}: layer_table = {layer_table} | swap in {swap_in_page_indices}, swap out {swap_out_indices}. ")
+        # logger.debug(f"layer{cls.layer_index} req{req_id}: layer_table = {layer_table} | swap in {swap_in_page_indices}, swap out {swap_out_indices}. ")
 
 def unified_attention_with_output(
     query: torch.Tensor,
@@ -571,11 +572,13 @@ def unified_attention_with_output(
             arkvale_query = query[attn_metadata.arkvale_decode_tokens]  # 获取处于 arkvale decode 阶段的 query [num_queries, num_q_heads, head_size]
             assert len(arkvale_query) == len(attn_metadata.arkvale_req_ids)
 
-            # 计算重要性得分
-            # NOTE: 每个 query 属于不同的 req_id, digest 也不同
+        # 计算重要性得分
+        # NOTE: 每个 query 属于不同的 req_id, digest 也不同
+        with record_function("calculate_arkvale_scores"):
             arkvale_scores = calculate_arkvale_scores(self, attn_metadata, arkvale_query)  # list[Tensor]
 
-            # 根据重要性得分交换 arkvale 页面
+        # 根据重要性得分交换 arkvale 页面
+        with record_function("swap_arkvale_pages"):
             swap_arkvale_pages(self, attn_metadata, arkvale_scores)  # NOTE: 需要忽略 sink pages 和 win pages
 
             # NOTE: 这里没有"篡改" FlashAttentionMetadata, 而是在 _prepare_inputs() 中修改了 attn_metadata, 使其符合 arkvale 的需要

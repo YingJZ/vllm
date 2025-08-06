@@ -338,7 +338,7 @@ class Scheduler(SchedulerInterface):
                 else:
                     scheduled_running_reqs.append(request)
                     req_to_new_block_ids[request.request_id] = ([],)
-                    if request.num_computed_tokens % self.block_size == 0:
+                    if (request.num_computed_tokens + num_new_tokens) % self.block_size == 0:
                         # 当一个块写满时，需要分配一个新的 CPU block
                         new_cpu_block_id = self.cpu_cache_manager.allocate_new_blocks(request.request_id, request.num_computed_tokens + num_new_tokens)
                         assert len(new_cpu_block_id) == 1, f"new_cpu_block_id = {new_cpu_block_id}, which is not expected."
@@ -396,7 +396,7 @@ class Scheduler(SchedulerInterface):
 
                     if preempted_req_index < req_index:
                         req_index -= 1
-                    assert req_index == self.running.index(request)
+                    assert preempted_req == request or req_index == self.running.index(request)
 
                     self.kv_cache_manager.free(preempted_req)   # 释放被抢占的请求占用的 KV 块【v1 版本的 vllm 没有实现 SWAP】
                     preempted_req.status = RequestStatus.PREEMPTED
@@ -1076,16 +1076,16 @@ class Scheduler(SchedulerInterface):
 
         # [ArkVale] 如果一个 req 的所有 block 均已复制完成，则将该 req 的状态从 RUNNING_WAITING_FOR_SWAP 改为 RUNNING
         # 处理异步完成的 swap 请求
-        for req in self.running:
-            if (req.status == RequestStatus.RUNNING_WAITING_FOR_SWAP and 
-                req.request_id in self.async_swap_completed_reqs):
-                req.status = RequestStatus.RUNNING_ARKVALE_DECODING
-                # 释放 prefill 阶段占用的显存 (除了 sink pages 和 win pages!)
-                # 为 decode 阶段需要需要占用的显存预分配足够的空间
-                self.kv_cache_manager.prepare_for_decoding(req, self.page_budgets, self.n_sink_pages, self.n_win_pages)
-                req.first_arkvale_decoding = True
-                self.async_swap_completed_reqs.remove(req.request_id)
-                logger.debug(f"[ArkVale] 请求 {req.request_id} 异步 swap 完成，状态更新为 RUNNING_ARKVALE_DECODING")
+        if self.async_swap_completed_reqs:
+            for req in self.running:
+                if (req.status == RequestStatus.RUNNING_WAITING_FOR_SWAP and req.request_id in self.async_swap_completed_reqs):
+                    req.status = RequestStatus.RUNNING_ARKVALE_DECODING
+                    # NOTE: 保留原显存中的前 page_budgets - 1 块和最后一块
+                    self.kv_cache_manager.prepare_for_decoding(req, self.page_budgets, self.n_sink_pages, self.n_win_pages)
+                    req.first_arkvale_decoding = True
+
+                    self.async_swap_completed_reqs.remove(req.request_id)
+                    logger.debug(f"[ArkVale] 请求 {req.request_id} 异步 swap 完成，状态更新为 RUNNING_ARKVALE_DECODING")
                 
         # 兼容原有的同步方式（如果 ModelRunnerOutput 中还有 swap_finished 信息）
         if model_runner_output.swap_finished is not None:
@@ -1219,6 +1219,7 @@ class Scheduler(SchedulerInterface):
         assert request.is_finished()
         self.kv_cache_manager.free(request)
         self.kv_cache_manager.free_block_hashes(request)
+        self.cpu_cache_manager.free(request.request_id)    # [ArkVale] 请求完成后，释放 CPU 块
         del self.requests[request.request_id]
 
     def get_num_unfinished_requests(self) -> int:
