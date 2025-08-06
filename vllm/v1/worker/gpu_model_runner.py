@@ -2690,12 +2690,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 break
         
         # 测试：输出任意一个 req 的 layer_table
-        if req_ids:
-            # 输出任意一个 req 的 layer_table
-            sample_req_id = next(iter(req_ids))
-            logger.debug(f"layer_tables[{sample_req_id}]:")
-            for layer_idx in range(self.layer_tables[sample_req_id].shape[0]):
-                logger.debug(f"  layer {layer_idx}: {self.layer_tables[sample_req_id][layer_idx].tolist()}")
+        # if req_ids:
+        #     # 输出任意一个 req 的 layer_table
+        #     sample_req_id = next(iter(req_ids))
+        #     logger.debug(f"layer_tables[{sample_req_id}]:")
+        #     for layer_idx in range(self.layer_tables[sample_req_id].shape[0]):
+        #         logger.debug(f"  layer {layer_idx}: {self.layer_tables[sample_req_id][layer_idx].tolist()}")
 
     def execute_model(
         self,
@@ -3126,7 +3126,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         with self._swap_lock:
                             self.block_swap_events[req_id] = swap_event
                         
-                        logger.debug(f"[ArkVale] 后台线程: req {req_id} 的单块 swap 已提交，事件已记录")
+                        # logger.debug(f"[ArkVale] 后台线程: req {req_id} 的单块 swap 已提交，事件已记录")
                     except Exception as e:
                         logger.error(f"[ArkVale] 后台执行单块swap失败 (req {req_id}): {e}")
                 else:

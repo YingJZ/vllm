@@ -485,8 +485,8 @@ def calculate_arkvale_scores(self: Attention, attn_metadata, arkvale_query: torc
 
 
 def swap_in_page(cls: Attention, cpu_block_id: int, gpu_block_id: int) -> None:
-    assert cls.kv_cache_cpu is not None, "CPU KV cache is not initialized"
-    logger.debug(f"swap in page CPU#{cpu_block_id} to GPU#{gpu_block_id}")
+    # assert cls.kv_cache_cpu is not None, "CPU KV cache is not initialized"
+    # logger.debug(f"swap in page CPU#{cpu_block_id} to GPU#{gpu_block_id}")
     cls.kv_cache[0][:, gpu_block_id].copy_(cls.kv_cache_cpu[0][:, cpu_block_id], non_blocking=True)
 
 
@@ -534,7 +534,7 @@ def swap_arkvale_pages(cls: Attention, attn_metadata: Any, arkvale_scores: list[
             # 更新 layer_table
             layer_table[ind] = swap_in_page_ind
         
-        logger.debug(f"layer{cls.layer_index} req{req_id}: layer_table = {layer_table} | swap in {swap_in_page_indices}, swap out {swap_out_indices}. ")
+        # logger.debug(f"layer{cls.layer_index} req{req_id}: layer_table = {layer_table} | swap in {swap_in_page_indices}, swap out {swap_out_indices}. ")
 
 def unified_attention_with_output(
     query: torch.Tensor,
