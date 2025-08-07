@@ -338,8 +338,10 @@ class Scheduler(SchedulerInterface):
                 else:
                     scheduled_running_reqs.append(request)
                     req_to_new_block_ids[request.request_id] = ([],)
-                    if (request.num_computed_tokens + num_new_tokens) % self.block_size == 0:
+
+                if (request.num_computed_tokens + num_new_tokens) % self.block_size == 0:
                         # 当一个块写满时，需要分配一个新的 CPU block
+                        # NOTE: 不管是不是第一次进入 arkvale 解码阶段，这种情况下都需要分配新的 CPU block
                         new_cpu_block_id = self.cpu_cache_manager.allocate_new_blocks(request.request_id, request.num_computed_tokens + num_new_tokens)
                         assert len(new_cpu_block_id) == 1, f"new_cpu_block_id = {new_cpu_block_id}, which is not expected."
                         arkvale_req_new_blocks.append((request.request_id, new_cpu_block_id[0].block_id))
