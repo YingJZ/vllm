@@ -47,42 +47,55 @@ class BenchmarkStats:
             total_time=sum(s.total_time for s in stats_list) / n,
         )
     
-    def print_summary(self):
+    def print_summary(self, output_file: Optional[str] = None):
         """打印性能统计摘要"""
         if not self.token_stats:
             print("No benchmark data available")
             return
             
         avg_stats = self.get_average_stats()
-        print("\n=== ArkVale Performance Benchmark Summary ===")
-        print(f"Total tokens processed: {len(self.token_stats)}")
-        print(f"Average Estimate time: {avg_stats.estimate_time*1000:.2f} ms")
-        print(f"Average Select time: {avg_stats.select_time*1000:.2f} ms")
-        print(f"Average Recall time: {avg_stats.recall_time*1000:.2f} ms")
-        print(f"Average Attention time: {avg_stats.attn_time*1000:.2f} ms")
-        print(f"Average Others time: {avg_stats.others_time*1000:.2f} ms")
-        print(f"Average Total time: {avg_stats.total_time*1000:.2f} ms")
+        
+        # Create output content
+        output = []
+        output.append("\n=== ArkVale Performance Benchmark Summary ===")
+        output.append(f"Total tokens processed: {len(self.token_stats)}")
+        output.append(f"Average Estimate time: {avg_stats.estimate_time*1000:.2f} ms")
+        output.append(f"Average Select time: {avg_stats.select_time*1000:.2f} ms")
+        output.append(f"Average Recall time: {avg_stats.recall_time*1000:.2f} ms")
+        output.append(f"Average Attention time: {avg_stats.attn_time*1000:.2f} ms")
+        output.append(f"Average Others time: {avg_stats.others_time*1000:.2f} ms")
+        output.append(f"Average Total time: {avg_stats.total_time*1000:.2f} ms")
         
         # 打印各操作时间占比
         total = avg_stats.total_time
         if total > 0:
-            print("\n=== Time Distribution ===")
-            print(f"Estimate: {avg_stats.estimate_time/total*100:.1f}%")
-            print(f"Select: {avg_stats.select_time/total*100:.1f}%") 
-            print(f"Recall: {avg_stats.recall_time/total*100:.1f}%")
-            print(f"Attention: {avg_stats.attn_time/total*100:.1f}%")
-            print(f"Others: {avg_stats.others_time/total*100:.1f}%")
+            output.append("\n=== Time Distribution ===")
+            output.append(f"Estimate: {avg_stats.estimate_time/total*100:.1f}%")
+            output.append(f"Select: {avg_stats.select_time/total*100:.1f}%") 
+            output.append(f"Recall: {avg_stats.recall_time/total*100:.1f}%")
+            output.append(f"Attention: {avg_stats.attn_time/total*100:.1f}%")
+            output.append(f"Others: {avg_stats.others_time/total*100:.1f}%")
         
         # 分层统计
         if self.layer_stats:
-            print("\n=== Per-Layer Statistics ===")
+            output.append("\n=== Per-Layer Statistics ===")
             for layer_idx in sorted(self.layer_stats.keys()):
                 layer_avg = self.get_average_stats(layer_idx)
-                print(f"Layer {layer_idx}: Total={layer_avg.total_time*1000:.2f}ms, "
-                      f"Estimate={layer_avg.estimate_time*1000:.2f}ms, "
-                      f"Select={layer_avg.select_time*1000:.2f}ms, "
-                      f"Recall={layer_avg.recall_time*1000:.2f}ms, "
-                      f"Attn={layer_avg.attn_time*1000:.2f}ms")
+                output.append(f"Layer {layer_idx}: Total={layer_avg.total_time*1000:.2f}ms, "
+                    f"Estimate={layer_avg.estimate_time*1000:.2f}ms, "
+                    f"Select={layer_avg.select_time*1000:.2f}ms, "
+                    f"Recall={layer_avg.recall_time*1000:.2f}ms, "
+                    f"Attn={layer_avg.attn_time*1000:.2f}ms")
+        
+        # Print to console
+        for line in output:
+            print(line)
+
+        # Write to file if specified
+        if output_file:
+            with open(output_file, 'w') as f:
+                for line in output:
+                    f.write(line + '\n')
 
 
 class BenchmarkTimer:
@@ -171,7 +184,7 @@ class AsyncSafeBenchmarkTimer:
 
 # 全局基准测试实例
 _global_benchmark = BenchmarkStats()
-_benchmark_enabled = False
+_benchmark_enabled = True
 _use_async_safe_timing = True  # 默认使用异步安全计时
 _thread_local = threading.local()
 
@@ -241,6 +254,10 @@ def finish_token_benchmark():
     _thread_local.layer_idx = None
     _thread_local.token_start_time = None
 
+    # 如果采样的 token 超过一定数量，可以考虑将统计信息写入文件
+    # if len(_global_benchmark.token_stats) % 1000 == 0:
+    #     _global_benchmark.print_summary(output_file="benchmark_log.txt")
+
 def record_estimate_time(elapsed_time: float):
     """记录估算时间"""
     if not _benchmark_enabled:
@@ -282,9 +299,9 @@ def reset_benchmark_stats():
     global _global_benchmark
     _global_benchmark = BenchmarkStats()
 
-def print_benchmark_summary():
+def print_benchmark_summary(output_file: Optional[str] = None):
     """打印基准测试摘要"""
-    _global_benchmark.print_summary()
+    _global_benchmark.print_summary(output_file)
 
 # 上下文管理器，用于方便的计时
 class TimingContext:

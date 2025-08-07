@@ -40,6 +40,7 @@ from vllm.v1.structured_output import StructuredOutputManager
 
 logger = init_logger(__name__)
 
+from vllm.arkvale.benchmark import print_benchmark_summary
 
 class Scheduler(SchedulerInterface):
 
@@ -1072,6 +1073,9 @@ class Scheduler(SchedulerInterface):
             if not stopped:
                 new_running.append(request)
         self.running = new_running
+
+        if len(self.running) == 0:
+            print_benchmark_summary(output_file = "benchmark_log.txt")
 
         # KV Connector: update state for finished KV Transfers.
         self._update_from_kv_xfer_finished(model_runner_output)

@@ -88,6 +88,8 @@ from vllm.model_executor.models.utils import extract_layer_index
 
 from vllm import _custom_ops as ops     # [ArkVale] 需要使用其中的 swap_block
 
+import vllm.arkvale.benchmark as benchmark
+
 if TYPE_CHECKING:
     import xgrammar as xgr
     import xgrammar.kernels.apply_token_bitmask_inplace_torch_compile as xgr_torch_compile  # noqa: E501
@@ -340,12 +342,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.digests: dict[str, torch.Tensor] = dict()
         self.digests_binded: bool = False
         # 单个 req 的 digest 最多占多少块 (上取整)
-        self.digest_max_num_blocks = (self.max_num_tokens - 1) // self.cache_config.block_size + 1
+        self.digest_max_num_blocks = (self.max_model_len - 1) // self.cache_config.block_size + 1
         # [ArkVale] 用于存储一个 req 每层 layer 对应的实际 block (-1 表示空)
         # 结构: req_id -> (num_layers, num_blocks)
         self.layer_tables: dict[str, torch.Tensor] = dict()
         # [ArkVale] HACK: 配置项暂时通过 config.py 写死了
         self.arkvale_config = ArkValeConfig()
+        logger.info(
+            f"ArkValeConfig: {self.arkvale_config}, "
+            f"max_model_len: {self.max_model_len}, "
+            f"max_num_tokens: {self.max_num_tokens}, "
+            f"max_num_reqs: {self.max_num_reqs}"
+        )
         # NOTE: 在这里新增的数据结构，需要在请求完成后进行销毁！
         # 具体在 `_update_states` 函数的开头处理
 
@@ -2697,11 +2705,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         #     for layer_idx in range(self.layer_tables[sample_req_id].shape[0]):
         #         logger.debug(f"  layer {layer_idx}: {self.layer_tables[sample_req_id][layer_idx].tolist()}")
 
+    def _check_all_requests_arkvale(self) -> bool:
+        for req in self.requests.values():
+            if not req.arkvale_decoding:
+                return False
+        return True
+
     def execute_model(
         self,
         scheduler_output: "SchedulerOutput",
         intermediate_tensors: Optional[IntermediateTensors] = None,
     ) -> Union[ModelRunnerOutput, IntermediateTensors]:
+        assert self._check_single_block_swap_completion()
+
         # 1. 根据 Scheduler 的输出，更新 Worker 的状态
         self._update_states(scheduler_output)
 
@@ -2738,6 +2754,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         
         # [ArkVale] 在模型执行前检查是否有 swap 操作完成
         self._check_and_notify_swap_completion()
+
+        if not scheduler_output.reqs_to_swap_out and self._check_all_requests_arkvale():
+            benchmark.start_token_benchmark()
         
         # 2. 如果本批次没有需要推理的token，直接返回空结果或仅做KV迁移
         if not scheduler_output.total_num_scheduled_tokens:
@@ -3016,6 +3035,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # [ArkVale] 检查 swap 操作完成状态
         self._check_and_notify_swap_completion()
+
+        benchmark.finish_token_benchmark()
 
         # 25. 返回最终推理结果
         return ModelRunnerOutput(
