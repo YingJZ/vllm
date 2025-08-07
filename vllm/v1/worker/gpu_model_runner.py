@@ -337,6 +337,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # from the KV cache of `shared_kv_cache_layers[layer_name]`.
         self.shared_kv_cache_layers: dict[str, str] = {}
 
+        self.enable_arkvale = os.environ.get("ENABLE_ARKVALE", "0").lower() in ["1", "true"]
         # [ArkVale] 用于存储 digest 的 dict. tensor 位于 GPU (self.device)
         # 结构：req_id -> digest (num_layers, 2, self.digest_max_num_blocks, num_kv_heads, head_size)
         self.digests: dict[str, torch.Tensor] = dict()
@@ -2474,6 +2475,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         
         HACK: CPU block 的数量暂时手动设置为 GPU block 数量的 arkvale_config.cpu_blocks_ratio 倍
         """
+        if not self.enable_arkvale:
+            return
+
         kv_caches_cpu = dict()
         for layer_name, kv_cache in kv_caches.items():
             _, num_blocks, block_size, num_kv_heads, head_size = kv_cache.shape
@@ -2711,6 +2715,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 return False
         return True
 
+    def _check_all_requests_decoding(self, scheduler_output: "SchedulerOutput") -> bool:
+        for x in scheduler_output.num_scheduled_tokens.values():
+            if x > 1:
+                return False
+        return True
+
     def execute_model(
         self,
         scheduler_output: "SchedulerOutput",
@@ -2755,7 +2765,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # [ArkVale] 在模型执行前检查是否有 swap 操作完成
         self._check_and_notify_swap_completion()
 
-        if not scheduler_output.reqs_to_swap_out and self._check_all_requests_arkvale():
+        if (self.enable_arkvale and not scheduler_output.reqs_to_swap_out and self._check_all_requests_arkvale()) or \
+            (not self.enable_arkvale and self._check_all_requests_decoding(scheduler_output)):
             benchmark.start_token_benchmark()
         
         # 2. 如果本批次没有需要推理的token，直接返回空结果或仅做KV迁移

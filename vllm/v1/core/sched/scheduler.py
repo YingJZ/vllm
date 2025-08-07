@@ -8,6 +8,7 @@ import time
 from collections import defaultdict
 from collections.abc import Iterable
 from typing import Any, Optional, Union
+import os
 
 from vllm.arkvale.config import ArkValeConfig
 from vllm.arkvale.cpu_cache_manager import CPUCacheManager
@@ -166,6 +167,7 @@ class Scheduler(SchedulerInterface):
         )
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
 
+        self.enable_arkvale = os.environ.get("ENABLE_ARKVALE", "0").lower() in ["1", "true"]
         # [ArkVale] 创建 CPU block pool
         self.cpu_cache_manager = CPUCacheManager(
             num_cpu_blocks=num_gpu_blocks * 2,  # [TODO] 设置 CPU block 数量的精确值
@@ -264,7 +266,7 @@ class Scheduler(SchedulerInterface):
 
             # [ArkVale] 进入 ArkVale 解码阶段的条件：
             # 1. prefill 已完成； 2. 当前请求使用的 block 数量 > page_budgets
-            if request.status == RequestStatus.RUNNING and \
+            if self.enable_arkvale and request.status == RequestStatus.RUNNING and \
                 request.num_computed_tokens >= request.num_prompt_tokens and \
                 request.num_computed_tokens > self.page_budgets * self.block_size:
                 # [TOCHECK] 
