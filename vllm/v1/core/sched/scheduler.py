@@ -1076,7 +1076,7 @@ class Scheduler(SchedulerInterface):
                 new_running.append(request)
         self.running = new_running
 
-        if len(self.running) == 0:
+        if len(self.running) == 0 and not (os.environ.get("DISABLE_BENCHMARK_OUTPUT", "0") == "1"):
             print_benchmark_summary(output_file = "benchmark_log.txt")
 
         # KV Connector: update state for finished KV Transfers.
