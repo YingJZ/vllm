@@ -1,3 +1,8 @@
+mycode/
+vllm/arkvale/*.bak
+arkvale_profiler/
+vllm_profiler/
+
 # ckpts
 ckpts/
 
@@ -205,3 +210,4 @@ shellcheck*/
 
 # Ignore moe/marlin_moe gen code
 csrc/moe/marlin_moe_wna16/kernel_*
+benchmark_log.txt

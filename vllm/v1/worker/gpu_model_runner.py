@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections import defaultdict
 import copy
 import gc
 import time
 import weakref
+import threading
+import queue
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Optional, Union
 
@@ -14,6 +17,13 @@ import torch.distributed
 import torch.nn as nn
 from tqdm import tqdm
 
+import os
+
+# [ArkVale] 添加 PyTorch Profiler 支持
+from torch.profiler import profile, record_function, ProfilerActivity
+
+from vllm.arkvale.config import ArkValeConfig
+from vllm.arkvale.digest import calc_digest, calc_digest_single_block
 import vllm.envs as envs
 from vllm.attention import AttentionType, get_attn_backend
 from vllm.attention.backends.abstract import AttentionBackend
@@ -46,9 +56,11 @@ from vllm.utils import (STR_DTYPE_TO_TORCH_DTYPE, DeviceMemoryProfiler,
                         GiB_bytes, LazyLoader, async_tensor_h2d, cdiv,
                         check_use_alibi, get_dtype_size,
                         is_pin_memory_available, round_up)
+from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
 from vllm.v1.attention.backends.mamba_attn import Mamba2AttentionBackend
 from vllm.v1.attention.backends.utils import (AttentionMetadataBuilder,
                                               CommonAttentionMetadata)
+from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.encoder_cache_manager import compute_encoder_budget
 from vllm.v1.kv_cache_interface import (AttentionSpec, FullAttentionSpec,
                                         KVCacheConfig, KVCacheSpec, MambaSpec,
@@ -63,7 +75,7 @@ from vllm.v1.spec_decode.eagle import EagleProposer
 from vllm.v1.spec_decode.medusa import MedusaProposer
 from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
 from vllm.v1.spec_decode.ngram_proposer import NgramProposer
-from vllm.v1.utils import bind_kv_cache
+from vllm.v1.utils import bind_kv_cache, bind_kv_cache_cpu
 from vllm.v1.worker.block_table import BlockTable
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
@@ -71,6 +83,12 @@ from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from ..sample.logits_processor import LogitsProcessorManager
 from .utils import (gather_mm_placeholders, initialize_kv_cache_for_kv_sharing,
                     sanity_check_mm_encoder_outputs, scatter_mm_placeholders)
+
+from vllm.model_executor.models.utils import extract_layer_index
+
+from vllm import _custom_ops as ops     # [ArkVale] 需要使用其中的 swap_block
+
+import vllm.arkvale.benchmark as benchmark
 
 if TYPE_CHECKING:
     import xgrammar as xgr
@@ -163,6 +181,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # self.model: nn.Module  # Set after load_model
         # Initialize in initialize_kv_cache
         self.kv_caches: list[torch.Tensor] = []
+        self.kv_caches_cpu: list[torch.Tensor] = [] # [ArkVale] 用于存储 KV 块的 CPU 内存 (pin_memory=True)
+        self.layer_name_to_index: dict[str, int] = {} # [ArkVale] layer_name -> kv_cache 中的 index 的映射关系
         self.attn_metadata_builders: list[AttentionMetadataBuilder] = []
         self.attn_backends: list[type[AttentionBackend]] = []
         # self.kv_cache_config: KVCacheConfig
@@ -317,6 +337,63 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # from the KV cache of `shared_kv_cache_layers[layer_name]`.
         self.shared_kv_cache_layers: dict[str, str] = {}
 
+        self.enable_arkvale = os.environ.get("ENABLE_ARKVALE", "0").lower() in ["1", "true"]
+        # [ArkVale] 用于存储 digest 的 dict. tensor 位于 GPU (self.device)
+        # 结构：req_id -> digest (num_layers, 2, self.digest_max_num_blocks, num_kv_heads, head_size)
+        self.digests: dict[str, torch.Tensor] = dict()
+        self.digests_binded: bool = False
+        # 单个 req 的 digest 最多占多少块 (上取整)
+        self.digest_max_num_blocks = (self.max_model_len - 1) // self.cache_config.block_size + 1
+        # [ArkVale] 用于存储一个 req 每层 layer 对应的实际 block (-1 表示空)
+        # 结构: req_id -> (num_layers, num_blocks)
+        self.layer_tables: dict[str, torch.Tensor] = dict()
+        # [ArkVale] HACK: 配置项暂时通过 config.py 写死了
+        self.arkvale_config = ArkValeConfig()
+        logger.info(
+            f"ArkValeConfig: {self.arkvale_config}, "
+            f"max_model_len: {self.max_model_len}, "
+            f"max_num_tokens: {self.max_num_tokens}, "
+            f"max_num_reqs: {self.max_num_reqs}"
+        )
+        # NOTE: 在这里新增的数据结构，需要在请求完成后进行销毁！
+        # 具体在 `_update_states` 函数的开头处理
+
+        # [ArkVale] 初始化 CUDA stream pool 用于异步 KV cache 操作
+        self.kv_swap_streams: list[torch.cuda.Stream] = []
+        self.pending_swap_operations = []  # 存储未完成的swap操作，用于延迟同步(仅在同步 swap 时使用)
+
+        self.block_swap_events = {}  # req_id -> cuda_event 用于单个 block 的异步复制控制
+        
+        # [ArkVale] CUDA Events 异步控制
+        self.swap_events = {}  # req_id -> cuda_event
+        self.swap_completion_callback = None  # 回调函数，由 scheduler 设置
+        self.sync_stream = None  # 用于同步各层复制完成的专用 stream
+        
+        # [ArkVale] 后台线程同步支持
+        self._sync_queue = queue.Queue()  # 用于传递同步任务到后台线程
+        self._sync_thread = None
+        self._sync_thread_stop_event = threading.Event()
+        self._swap_lock = threading.Lock()  # 保护共享数据的锁
+        self._init_sync_thread()
+        
+        # [ArkVale] Profiler 配置
+        self.enable_profiling = os.environ.get("VLLM_ENABLE_ARKVALE_PROFILING", "false").lower() == "true"
+        self.profiler_output_dir = os.environ.get("VLLM_ARKVALE_PROFILER_OUTPUT_DIR", "/tmp/arkvale_profiler")
+        self.profiler_instance = None  # 持久化的 profiler 实例
+        self.profiler_step_count = 0   # 跟踪 profiling 的步骤数
+        self.profiler_max_steps = int(os.environ.get("VLLM_ARKVALE_PROFILER_MAX_STEPS", "10"))  # 默认收集10轮
+        
+        # [ArkVale] Swap 行为配置
+        self.force_sync_swap = os.environ.get("VLLM_ARKVALE_FORCE_SYNC_SWAP", "false").lower() == "true"
+        
+        if self.enable_profiling:
+            logger.info(
+                f"ArkVale profiling enabled. Output directory: {self.profiler_output_dir}, "
+                f"Max steps: {self.profiler_max_steps}"
+            )
+
+        self._init_kv_swap_streams()
+
     def _may_reorder_batch(self, scheduler_output: "SchedulerOutput") -> None:
         """
         Update the order of requests in the batch based on the attention
@@ -363,10 +440,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         The SamplingMetadata is updated and copied to the GPU if there is a
         new/resumed/paused/finished request in the batch.
         """
+        # 1. 处理完成的请求 (根据 scheduler_output.finished_req_ids)
         # Remove finished requests from the cached states.
         for req_id in scheduler_output.finished_req_ids:
             self.requests.pop(req_id, None)
             self.encoder_cache.pop(req_id, None)
+            self.digests.pop(req_id, None)
+            self.layer_tables.pop(req_id, None)
         # Remove the finished requests from the persistent batch.
         # NOTE(woosuk): There could be an edge case where finished_req_ids and
         # scheduled_req_ids overlap. This happens when a request is aborted and
@@ -396,10 +476,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # consecutive batches contain mostly the same requests. If batches
         # have low request overlap (e.g., alternating between two distinct
         # sets of requests), this optimization becomes very inefficient.
+        # 2. 将本轮没有被调度的请求从 input_batch 中删除
+        # NOTE: 但是没有将这些请求从 cached states (self.kv_caches, self.requests) 中删除
         for req_id in unscheduled_req_ids:
             self.input_batch.remove_request(req_id)
 
-        req_ids_to_add: list[str] = []
+        req_ids_to_add: list[str] = []  # NOTE: 记录需要加入 input_batch 的 req ids (包括新请求&恢复的请求)
         # Add new requests to the cached states.
         for new_req_data in scheduler_output.scheduled_new_reqs:
             req_id = new_req_data.req_id
@@ -519,6 +601,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
             # For the last rank, we don't need to update the token_ids_cpu
             # because the sampled tokens are already cached.
+            # 不用管里面的，因为暂时只考虑单个结点
             if not is_last_rank:
                 # Add new_token_ids to token_ids_cpu.
                 start_token_index = num_computed_tokens
@@ -553,6 +636,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self._may_reorder_batch(scheduler_output)
         # Refresh batch metadata with any pending updates.
         self.input_batch.refresh_metadata()
+        logger.debug(f"_update_states 后，input_batch 中的请求：{self.input_batch.req_ids}")
 
     def _get_cumsum_and_arange(
         self,
@@ -586,6 +670,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             logits_indices, spec_decode_metadata
         ]
         """
+        # [ArkVale] 确定哪些 input batch 中的请求处于 arkvale decoding 阶段
+        arkvale_reqs = dict() # ind -> req_id
+        for req_id, req_state in self.requests.items():
+            if bool(req_state.arkvale_decoding) and req_id in self.input_batch.req_id_to_index:
+                arkvale_reqs[self.input_batch.req_id_to_index[req_id]] = req_id
+        # 根据 arkvale_reqs 的 key 的顺序，生成 arkvale_req_ids 和 arkvale_req_inds
+        arkvale_req_inds = sorted(arkvale_reqs.keys())  # 按照 index 排序
+        arkvale_req_ids = [arkvale_reqs[ind] for ind in arkvale_req_inds]  # 对应的 req_id 列表
+        arkvale_req_inds_np = np.array(arkvale_req_inds, dtype=np.int32)  # 转换为 numpy 数组
+
         total_num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
         assert total_num_scheduled_tokens > 0
         num_reqs = self.input_batch.num_reqs
@@ -655,9 +749,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # NOTE(woosuk): We can't simply use `token_indices // block_size`
             # here because M (max_model_len) is not necessarily divisible by
             # block_size.
+            
+            # [ArkVale] 根据是否为 ArkVale 请求来设置不同的 block_table_col_indices
+            # 计算块表的列索引 block_table_col_indices
+            block_table_col_indices = positions_np // block_size
+            # 对于 ArkVale 请求，块表的列索引永远为 page_budgets - 1
+            if len(arkvale_req_inds_np) > 0:
+                arkvale_token_mask = np.isin(req_indices, arkvale_req_inds_np)
+                arkvale_token_indices = np.where(arkvale_token_mask)[0]
+                block_table_col_indices[arkvale_token_indices] = self.arkvale_config.page_budget - 1
+
             block_table_indices = (
                 req_indices * block_table.max_num_blocks_per_req +
-                positions_np // block_size)
+                block_table_col_indices)
             block_table_cpu = block_table.get_cpu_tensor()
             block_numbers = block_table_cpu.flatten(
             )[block_table_indices].numpy()  # block_numbers: 每个 token 对应的块序号的 List
@@ -709,7 +813,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.query_start_loc_cpu[num_reqs].item())
 
         query_start_loc = self.query_start_loc[:num_reqs + 1]
-        seq_lens = self.seq_lens[:num_reqs]
+        seq_lens = self.seq_lens[:num_reqs].clone()  # [ArkVale] 复制一份，避免后续修改影响原数据
+
+        # [ArkVale] 修改 arkvale decode 阶段的请求的 seq_lens
+        block_size = self.cache_config.block_size
+        for req_id in arkvale_req_ids:
+            req_ind = self.input_batch.req_id_to_index[req_id]
+            seq_lens[req_ind] = seq_lens[req_ind] % block_size + \
+                (self.arkvale_config.page_budget - 1) * block_size
 
         common_attn_metadata = CommonAttentionMetadata(
             query_start_loc=query_start_loc,
@@ -741,7 +852,35 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 common_prefix_len=common_prefix_len,
                 common_attn_metadata=common_attn_metadata,
             ))
+            # [ArkVale] 避免修改 builder 本身，在基础的 builder 完成后，再添加 arkvale 相关的信息
+            if len(arkvale_req_ids) > 0:
+                # 更改 max_seq_len 为考虑 arkvale 后的结果
+                attn_metadata_i.max_seq_len = int(common_attn_metadata.seq_lens.max())
 
+                assert type(attn_metadata_i) == FlashAttentionMetadata
+                attn_metadata_i.arkvale_decode_tokens = torch.tensor(arkvale_token_mask, dtype=torch.bool)
+                attn_metadata_i.arkvale_req_ids = arkvale_req_ids   # list[str]
+                arkvale_req_inds_tensor = torch.tensor(arkvale_req_inds, dtype=torch.int64, device='cpu')
+                attn_metadata_i.arkvale_req_lens = torch.index_select(
+                    input=self.seq_lens, 
+                    dim=0, 
+                    index=arkvale_req_inds_tensor.to(self.device)
+                ).cpu().tolist()
+                attn_metadata_i.arkvale_req_block_ids = torch.index_select(
+                                                            input=self.input_batch.block_table.block_tables[kv_cache_group_id].get_cpu_tensor(), 
+                                                            dim=0, 
+                                                            index=arkvale_req_inds_tensor)
+                # HACK: cpu block ids 没有从 self.requests 中同步到 self.input_batch 中，只能逐个获取
+                # 是否需要同步? TODO: 确认这一部分操作的耗时，感觉可能会有点耗时？
+                cpu_block_ids = {}
+                max_len = -1
+                for req_id in arkvale_req_ids:
+                    req_state = self.requests[req_id]
+                    cpu_block_ids[req_id] = req_state.cpu_block_ids
+                attn_metadata_i.arkvale_req_cpu_block_ids = cpu_block_ids   # dict[str, list[int]]
+
+            # 这里给每个层都分配了 attn_metadata
+            # kv_cache_group_spec.layer_names 中包含所有 attention 层的名字
             for layer_name in kv_cache_group_spec.layer_names:
                 attn_metadata[layer_name] = attn_metadata_i
 
@@ -2287,7 +2426,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             Dict[str, torch.Tensor]: A map between layer names to their
             corresponding memory buffer for KV cache.
         """
-        # 为每个 KV cache group 分配一块连续的一维扁平内存 torch.zeros(size, dtype=..., device=...)
+        # 为每个 attention 层分配一块连续的一维扁平内存 torch.zeros(size, dtype=..., device=...)
         # 这个函数按照 kv_cache_config.kv_cache_tensors 中的配置分配 tensor，
         # 会根据 kv_cache_config.kv_cache_tensors.shared_by 执行【静态】tensor 共享
         kv_cache_raw_tensors = self._allocate_kv_cache_tensors(kv_cache_config)
@@ -2313,11 +2452,45 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # 将 dict 类型的 kv_caches 转为 list 类型的 self.kv_caches
         # list 的顺序取决于 layer_name 中包含的数字，从小到大排列
         # 同时，通过 static_forward_context。将每个层的 kv_cache 绑定到每个层的 Attention 模块中
-        # （static_forward_context 是 vLLM 里所有需要“全局可见”的层对象的注册表）
+        # （static_forward_context 是 vLLM 里所有需要"全局可见"的层对象的注册表）
         bind_kv_cache(kv_caches,
                       self.compilation_config.static_forward_context,
                       self.kv_caches)
+
+        # [Arkvale] 初始化 layer_name -> kv_cache 中的 index 的映射关系
+        index2name = defaultdict(list)
+        for layer_name in kv_caches:
+            index2name[extract_layer_index(layer_name)].append(layer_name)
+        for layer_index in sorted(index2name.keys()):
+            layer_name = index2name[layer_index][0]
+            self.layer_name_to_index[layer_name] = layer_index
+
         return kv_caches
+
+    def initialize_kv_caches_cpu(self, kv_caches: dict[str, torch.Tensor]) -> None:
+        """
+        [ArkVale] 初始化 CPU 内存中的 KV 缓存 `self.kv_caches_cpu`, 并且和 GPU 中的 KV 缓存一样绑定到各个 Attention 层
+        Args:
+            kv_caches: list[torch.Tensor] 由 num_layers 个形状为 [2, num_blocks, block_size, num_kv_heads, head_size] 的 tensor 组成
+        
+        HACK: CPU block 的数量暂时手动设置为 GPU block 数量的 arkvale_config.cpu_blocks_ratio 倍
+        """
+        if not self.enable_arkvale:
+            return
+
+        kv_caches_cpu = dict()
+        for layer_name, kv_cache in kv_caches.items():
+            _, num_blocks, block_size, num_kv_heads, head_size = kv_cache.shape
+            assert block_size == self.cache_config.block_size, f"unexpected kv_cache shape: {kv_cache.shape}"
+            num_cpu_blocks = int(self.arkvale_config.cpu_blocks_ratio * num_blocks)
+            kv_caches_cpu[layer_name] = torch.zeros(
+                (2, num_cpu_blocks, block_size, num_kv_heads, head_size), dtype=self.kv_cache_dtype, device="cpu", pin_memory=True)
+        
+        # bind
+        bind_kv_cache_cpu(kv_caches_cpu,
+                      self.compilation_config.static_forward_context,
+                      self.kv_caches_cpu)
+        
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         """
@@ -2329,7 +2502,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.kv_cache_config = kv_cache_config
         self.may_reinitialize_input_batch(kv_cache_config)
         self.initialize_attn_backend(kv_cache_config)
-        kv_caches = self.initialize_kv_cache_tensors(kv_cache_config)   # 真正分配 KV cache 的内存/显存张量
+        kv_caches = self.initialize_kv_cache_tensors(kv_cache_config)   # 真正分配 KV cache 的显存张量
+        
+        self.initialize_kv_caches_cpu(kv_caches) # [ArkVale] 初始化 CPU 内存中的 KV 缓存 (self.kv_caches_cpu)
 
         if self.speculative_config and self.speculative_config.use_eagle():
             assert isinstance(self.drafter, EagleProposer)
@@ -2421,14 +2596,179 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     page_size_padded=page_size_padded)
 
         return kv_cache_spec
+    
+    def _swap_out_kv_caches(self, reqs_to_swap_out: dict[str, list[tuple[int, int]]]) -> None:
+        """
+        [ArkVale] 将 GPU 块复制到 CPU 块
+        [优化] 使用单个 CUDA stream 并支持延迟同步，与 digest 计算并行
+        """
+        # 更新 self.requests 中的每个请求的 cpu_block_ids
+        for req_id, block_pairs in reqs_to_swap_out.items():
+            # block_pairs 是 [(gpu_block_id, cpu_block_id), ...]
+            gpu_block_ids, cpu_block_ids = zip(*block_pairs)
+            self.requests[req_id].cpu_block_ids = list(cpu_block_ids)
+        
+        # 使用单个流进行异步复制
+        swap_stream = self.kv_swap_streams[0]
+        
+        # 异步复制所有层的 KV cache
+        with torch.cuda.stream(swap_stream):
+            for kv_cache, kv_cache_cpu in zip(self.kv_caches, self.kv_caches_cpu):
+                for req_id, block_pairs in reqs_to_swap_out.items():
+                    for gpu_block_id, cpu_block_id in block_pairs:
+                        kv_cache_cpu[:, cpu_block_id].copy_(
+                            kv_cache[:, gpu_block_id], 
+                            non_blocking=True
+                        )
+        
+        # 记录有待完成的 swap 操作，延迟到 execute_model 末尾同步
+        self.pending_swap_operations.extend(reqs_to_swap_out.keys())
+
+
+    def _bind_digests(self, forward_context: dict[str, "Attention"]) -> None:
+        """[ArkVale] 将 digests 绑定到各个 Attention 层"""
+        for layer_name in forward_context.keys():
+            forward_context[layer_name].digests = self.digests
+            forward_context[layer_name].layer_index = self.layer_name_to_index[layer_name]
+
+    def _generate_digests(self, reqs_to_swap_out: dict[str, list[tuple[int, int]]]) -> None:
+        """
+        [ArkVale] 为已经完成 prefill 阶段的 req 产生 digest
+        NOTE: 只有完整的块对才能产生 digest
+        现在在独立的 CUDA stream 中执行，与 swap 操作并行
+        """
+        if not reqs_to_swap_out:
+            return
+            
+        num_layers = len(self.kv_caches)
+        _, num_blocks, block_size, num_kv_heads, head_size = self.kv_caches[0].shape
+        digest_shape = (num_layers, 2, self.digest_max_num_blocks, num_kv_heads, head_size)
+
+        # 在 digest stream 中执行所有 digest 相关操作
+        with torch.cuda.stream(self.digest_stream):
+            with record_function("digest_memory_allocation"):
+                for req_id, block_pairs in reqs_to_swap_out.items():
+                    # 分配 digest 空间，使用与模型参数相同的数据类型
+                    self.digests[req_id] = torch.zeros(digest_shape, dtype=self.dtype, device=self.device)
+            
+            with record_function("digest_computation"):
+                for req_id, block_pairs in reqs_to_swap_out.items():
+                    # 计算 digest
+                    calc_digest(
+                        kv_caches=self.kv_caches,
+                        block_ids=self.requests[req_id].block_ids[0],  # 鬼知道为啥 block_ids 是 tuple[list[int], ...]
+                        seq_len=self.requests[req_id].num_computed_tokens, 
+                        digest=self.digests[req_id]
+                    )
+        
+        # 记录 digest stream 的事件，用于后续同步
+        digest_event = torch.cuda.Event()
+        digest_event.record(self.digest_stream)
+        self.digest_events = getattr(self, 'digest_events', {})
+        
+        # 为这批请求记录 digest 完成事件
+        for req_id in reqs_to_swap_out.keys():
+            self.digest_events[req_id] = digest_event
+        
+        if not self.digests_binded:
+            # digest 绑定不需要在 stream 中执行，可以在默认流中进行
+            self._bind_digests(self.compilation_config.static_forward_context)
+            self.digests_binded = True
+
+    def _init_layer_table(self, req_ids: set[str]) -> None:
+        """
+        [ArkVale] 初始化 layer_table
+        NOTE: 这里 layer_table 的初值要与 single_type_kv_cache_manager.py 的 prepare_for_decoding() 函数的行为保持一致
+        NOTE: 假设最后一个 block 始终保留
+        """
+        num_layers = len(self.kv_caches)
+        for req_id in req_ids:
+            if req_id not in self.layer_tables:
+                # 设置 layer_table 前 page_budget-1 列为 0,1,2,...,page_budget-2
+                # 使用clone()创建一个新的内存副本，避免共享内存问题
+                self.layer_tables[req_id] = torch.arange(self.arkvale_config.page_budget - 1).expand(num_layers, -1).clone()
+                # 设置最后一列为 num_blocks-1
+                num_blocks = len(self.requests[req_id].block_ids[0])
+                self.layer_tables[req_id][:, -1] = num_blocks - 1
+            else:
+                logger.error(f"Layer table for request {req_id} already exists, skipping initialization.")
+        
+        # 将 layer_tables 绑定到各个 Attention 层
+        forward_context = self.compilation_config.static_forward_context
+        for layer_name in forward_context.keys():
+            if forward_context[layer_name].layer_tables is None:
+                forward_context[layer_name].layer_tables = self.layer_tables
+            else:
+                break
+        
+        # 测试：输出任意一个 req 的 layer_table
+        # if req_ids:
+        #     # 输出任意一个 req 的 layer_table
+        #     sample_req_id = next(iter(req_ids))
+        #     logger.debug(f"layer_tables[{sample_req_id}]:")
+        #     for layer_idx in range(self.layer_tables[sample_req_id].shape[0]):
+        #         logger.debug(f"  layer {layer_idx}: {self.layer_tables[sample_req_id][layer_idx].tolist()}")
+
+    def _check_all_requests_arkvale(self) -> bool:
+        for req in self.requests.values():
+            if not req.arkvale_decoding:
+                return False
+        return True
+
+    def _check_all_requests_decoding(self, scheduler_output: "SchedulerOutput") -> bool:
+        for x in scheduler_output.num_scheduled_tokens.values():
+            if x > 1:
+                return False
+        return True
+
     def execute_model(
         self,
         scheduler_output: "SchedulerOutput",
         intermediate_tensors: Optional[IntermediateTensors] = None,
     ) -> Union[ModelRunnerOutput, IntermediateTensors]:
+        assert self._check_single_block_swap_completion()
+
         # 1. 根据 Scheduler 的输出，更新 Worker 的状态
         self._update_states(scheduler_output)
 
+        # [ArkVale] 如果本批次有需要进行 SWAP 的请求，则将这些请求的 KV 块异步复制到 CPU 内存中
+        #           同时需要为这些块产生对应的 digest，用于后续的 KV 迁移
+        if scheduler_output.reqs_to_swap_out:
+            # [ArkVale] 如果启用了 profiling，并且还没有达到最大步数，则确保 profiler 正在运行
+            # NOTE: 在这里才进入 ArkVale 阶段
+            if hasattr(self, 'enable_profiling') and self.enable_profiling and self.profiler_step_count < self.profiler_max_steps:
+                if self.profiler_instance is None:
+                    self.profiler_instance = self._start_persistent_profiler()
+                self.profiler_step_count += 1
+
+            # [ArkVale] ArkVale swapping 的 req 的状态也需要更新（暂时只需要更新 num_computed_tokens）
+            md = scheduler_output.reqs_to_swap_out_metadata
+            req_ids = md.req_ids
+            num_computed_tokens = md.num_computed_tokens
+            for req_id, num_tokens in zip(req_ids, num_computed_tokens):
+                self.requests[req_id].num_computed_tokens = num_tokens
+
+                self.requests[req_id].arkvale_decoding = True  # [ArkVale] 标记为 ArkVale 解码请求 TODO:只能用于同步的复制时
+
+                assert req_id not in self.input_batch._req_ids, f"ArkVale swap out 阶段的请求不应该出现在 input_batch 中 (req_id={req_id})"
+
+            # [ArkVale] 并行启动 swap 和 digest 操作
+            # 异步 swap out 和 digest 计算可以并行进行，提高效率
+            with record_function("arkvale_parallel_swap_and_digest"):
+                # 先启动异步的 KV cache 复制
+                self._swap_out_kv_caches_async(scheduler_output.reqs_to_swap_out, force_sync=self.force_sync_swap)
+                # 立即启动 digest 计算（在独立的 stream 中）
+                self._generate_digests(scheduler_output.reqs_to_swap_out)
+                
+            self._init_layer_table(scheduler_output.reqs_to_swap_out.keys())
+        
+        # [ArkVale] 在模型执行前检查是否有 swap 操作完成
+        self._check_and_notify_swap_completion()
+
+        if (self.enable_arkvale and not scheduler_output.reqs_to_swap_out and self._check_all_requests_arkvale()) or \
+            (not self.enable_arkvale and self._check_all_requests_decoding(scheduler_output)):
+            benchmark.start_token_benchmark()
+        
         # 2. 如果本批次没有需要推理的token，直接返回空结果或仅做KV迁移
         if not scheduler_output.total_num_scheduled_tokens:
             if not has_kv_transfer_group():
@@ -2439,6 +2779,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         #    调用对应的 AttentionMetadataBuilder 类，将产生的 slot mapping 写入 attn_metadata 中
         #      (llama 3.2 中，使用的是 FlashAttentionMetadataBuilder 类)
         #    返回注意力元数据、logits索引、结构化输出元数据等，为后续模型前向做准备
+        """self._prepare_inputs()"""
         (attn_metadata, attention_cuda_graphs, logits_indices,
          spec_decode_metadata, num_scheduled_tokens_np) = self._prepare_inputs(scheduler_output)
 
@@ -2494,7 +2835,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # 10. 判断是否需要跳过CUDA Graph
         skip_cuda_graphs = self.full_cuda_graph and not attention_cuda_graphs
 
-        # 11. 设置分布式/并行推理上下文，准备模型前向
+        """11. 设置分布式/并行推理上下文，准备模型前向"""
+        # HACK: 输出调试信息
+        logger.debug(f"当前运行的 req: {self.input_batch._req_ids}")
+
+        if hasattr(self, 'enable_profiling') and self.enable_profiling and \
+            self.profiler_step_count < self.profiler_max_steps and \
+                self.profiler_instance is not None:
+            self.profiler_step_count += 1
+
+        # [ArkVale] 在开始推理前，需要确保本轮需要用到的 digest 已经计算完成
+        assert self._check_single_block_swap_completion(), "在模型前向之前，所有单块的 swap 操作必须完成"
+
         with set_forward_context(
                 attn_metadata,  # 包含了 slot mapping 信息
                 self.vllm_config,
@@ -2504,15 +2856,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         ):
             self.maybe_setup_kv_connector(scheduler_output)
             # 12. 执行模型前向，获得hidden states或logits
-            model_output = self.model(  # self.model = LlamaForCausalLM (vllm/vllm/model_executor/models/llama.py)
-                input_ids=input_ids,
-                positions=positions,
-                intermediate_tensors=intermediate_tensors,
-                inputs_embeds=inputs_embeds,
-            )
+            with record_function("model_forward"):
+                model_output = self.model(  # self.model = LlamaForCausalLM (vllm/vllm/model_executor/models/llama.py)
+                    input_ids=input_ids,
+                    positions=positions,
+                    intermediate_tensors=intermediate_tensors,
+                    inputs_embeds=inputs_embeds,
+                )
             self.maybe_wait_for_kv_save() # 模型计算和 KV cache 的保存是异步进行的，所以这里需要等待 KV cache 保存完成
             finished_sending, finished_recving = (
                 self.get_finished_kv_transfers(scheduler_output))
+            
+            # [ArkVale] 模型执行完成后再次检查 swap 完成状态
+            with record_function("arkvale_check_swap_completion"):
+                self._check_and_notify_swap_completion()
+        
+        # [ArkVale] 如果达到了最大步数，则停止并保存 profiler
+        if (hasattr(self, 'enable_profiling') and self.enable_profiling and 
+            self.profiler_step_count >= self.profiler_max_steps and self.profiler_instance is not None):
+            self._stop_and_save_persistent_profiler()
+            self.profiler_instance = None
 
         # 13. hidden_states = model_output, 记录辅助hidden states输出(如果有)
         if self.use_aux_hidden_state_outputs:
@@ -2632,6 +2995,35 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             req_state = self.requests[req_id]
             req_state.output_token_ids.extend(sampled_ids)
 
+        # [ArkVale] 如果本批次有需要分配新的 CPU block 的请求，则:
+        # 1. 将这个块从GPU备份到CPU 
+        # 2. 计算 digest
+        # 3. 更新 layer_table，对 win page 的数据进行平移 [TODO] NOTE: 暂未实现 win page
+        #    不实现 win page 的话只需要更新 layer_table 中最后一列即可（同时清空对应的 GPU block）
+        if scheduler_output.arkvale_req_new_blocks:
+            for req_id, cpu_block_id in scheduler_output.arkvale_req_new_blocks:
+                gpu_block_id = self.requests[req_id].block_ids[0][-1]
+
+                # 将整个 swap 操作异步提交到后台线程执行
+                # 不再在主线程中执行 ops.swap_blocks，完全移到后台线程
+                self._submit_sync_task_async("execute_single_block_swap", (req_id, gpu_block_id, cpu_block_id))
+
+                # 在 digest stream 中计算 digest
+                with torch.cuda.stream(self.digest_stream):
+                    calc_digest_single_block(
+                        kv_caches=self.kv_caches,
+                        block_id=gpu_block_id,
+                        digests=self.digests[req_id],
+                        num_computed_tokens=self.requests[req_id].num_computed_tokens,
+                    )
+
+                # 更新最后一列 layer_table
+                num_blocks = self.requests[req_id].num_computed_tokens // self.cache_config.block_size
+                self.layer_tables[req_id][:, -1] = num_blocks - 1
+
+                # 更新 requests 中的 block_ids
+                self.requests[req_id].cpu_block_ids.append(cpu_block_id)
+
         # 23. 处理speculative decoding的draft token
         if not self.speculative_config:
             spec_token_ids = None
@@ -2652,6 +3044,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             get_kv_transfer_group().clear_connector_metadata()
         self.eplb_step()
 
+        # [ArkVale] 检查 swap 操作完成状态
+        self._check_and_notify_swap_completion()
+
+        benchmark.finish_token_benchmark()
+
         # 25. 返回最终推理结果
         return ModelRunnerOutput(
             req_ids=self.input_batch.req_ids,
@@ -2664,6 +3061,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             finished_sending=finished_sending,
             finished_recving=finished_recving,
             num_nans_in_logits=num_nans_in_logits,
+            swap_finished={},
         )
 
     def _maybe_pad_mamba_page_size(
@@ -2716,3 +3114,282 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 "the mamba page size")
 
         return attn_page_size
+
+    def _init_kv_swap_streams(self):
+        """[ArkVale] 初始化 CUDA stream 用于 KV cache 异步操作"""
+        self.kv_swap_streams = [torch.cuda.Stream()]  # 只使用一个流
+        self.sync_stream = torch.cuda.Stream()
+        self.digest_stream = torch.cuda.Stream()  # [ArkVale] 专门用于 digest 计算的 stream
+        logger.info("[ArkVale] 初始化了 1 个复制 stream + 1 个同步 stream + 1 个 digest stream")
+    
+    def _init_sync_thread(self):
+        """[ArkVale] 初始化后台同步线程"""
+        self._sync_thread = threading.Thread(
+            target=self._sync_thread_worker,
+            name="vllm-arkvale-sync",
+            daemon=True
+        )
+        self._sync_thread.start()
+        logger.info("[ArkVale] 后台同步线程已启动")
+    
+    def _sync_thread_worker(self):
+        """[ArkVale] 后台同步线程的工作函数"""
+        while not self._sync_thread_stop_event.is_set():
+            try:
+                # 从队列中获取同步任务，超时时间为0.1秒以便定期检查停止事件
+                task = self._sync_queue.get(timeout=0.1)
+                if task is None:  # 停止信号
+                    break
+                
+                # 执行同步任务
+                task_type, task_data = task
+                if task_type == "execute_single_block_swap":
+                    req_id, gpu_block_id, cpu_block_id = task_data
+                    try:
+                        with torch.cuda.stream(self.kv_swap_streams[0]):
+                            block_mapping = torch.tensor([[gpu_block_id, cpu_block_id]])
+                            for kv_cache, kv_cache_cpu in zip(self.kv_caches, self.kv_caches_cpu):
+                                ops.swap_blocks(kv_cache[0], kv_cache_cpu[0], block_mapping)
+                                ops.swap_blocks(kv_cache[1], kv_cache_cpu[1], block_mapping)
+                        
+                        swap_event = torch.cuda.Event()
+                        swap_event.record(self.kv_swap_streams[0])
+                        
+                        with self._swap_lock:
+                            self.block_swap_events[req_id] = swap_event
+                        
+                        # logger.debug(f"[ArkVale] 后台线程: req {req_id} 的单块 swap 已提交，事件已记录")
+                    except Exception as e:
+                        logger.error(f"[ArkVale] 后台执行单块swap失败 (req {req_id}): {e}")
+                else:
+                    logger.error(f"[ArkVale] 未知的任务类型: {task_type}")
+                        
+                self._sync_queue.task_done()
+                
+            except queue.Empty:
+                continue  # 超时继续检查停止事件
+            except Exception as e:
+                logger.error(f"[ArkVale] 后台同步线程出错: {e}")
+                
+        logger.info("[ArkVale] 后台同步线程已退出")
+    
+    def _submit_sync_task_async(self, task_type: str, task_data):
+        """[ArkVale] 异步提交同步任务到后台线程"""
+        try:
+            self._sync_queue.put((task_type, task_data), block=False)
+        except queue.Full:
+            logger.warning(f"[ArkVale] 同步任务队列已满，跳过任务: {task_type}")
+    
+    def _check_single_block_swap_completion(self) -> bool:
+        """[ArkVale] 检查单块swap操作的完成状态（非阻塞）"""
+        all_completed = True
+        
+        # 线程安全地检查 block_swap_events 中的事件状态
+        with self._swap_lock:
+            for req_id, event in list(self.block_swap_events.items()):
+                if event.query():  # 非阻塞检查事件是否完成
+                    # completed_reqs.append(req_id)
+                    del self.block_swap_events[req_id]
+                else:
+                    all_completed = False
+        
+        # if completed_reqs:
+        #     logger.debug(f"[ArkVale] 检测到完成的单块 swap: {completed_reqs}")
+        
+        return all_completed
+    
+    def _get_sync_queue_status(self) -> dict:
+        """[ArkVale] 获取同步队列的状态信息"""
+        return {
+            "queue_size": self._sync_queue.qsize(),
+            "thread_alive": self._sync_thread.is_alive() if self._sync_thread else False,
+            "pending_block_swaps": len(self.block_swap_events),
+            "pending_swap_events": len(getattr(self, 'swap_events', {}))
+        }
+    
+    def _shutdown_sync_thread(self):
+        """[ArkVale] 停止后台同步线程"""
+        if self._sync_thread and self._sync_thread.is_alive():
+            # 发送停止信号
+            self._sync_thread_stop_event.set()
+            self._sync_queue.put(None)  # 发送停止任务
+            self._sync_thread.join(timeout=1.0)  # 等待线程退出
+            if self._sync_thread.is_alive():
+                logger.warning("[ArkVale] 后台同步线程在1秒内未能正常退出")
+            else:
+                logger.info("[ArkVale] 后台同步线程已正常退出")
+    
+    def _sync_pending_swap_operations(self) -> dict[str, bool]:
+        """[ArkVale] 同步所有待完成的 swap 操作"""
+        swap_finished: dict[str, bool] = dict()
+        if self.pending_swap_operations:
+            self.kv_swap_streams[0].synchronize()  # 只同步单个流
+            for req_id in self.pending_swap_operations:
+                swap_finished[req_id] = True
+            self.pending_swap_operations.clear()
+            logger.debug("[ArkVale] 已同步所有待完成的 swap 操作")
+        return swap_finished
+
+    def _sync_pending_digest_operations(self) -> None:
+        """[ArkVale] 同步所有待完成的 digest 操作"""
+        if hasattr(self, 'digest_stream'):
+            self.digest_stream.synchronize()
+            logger.debug("[ArkVale] 已同步所有待完成的 digest 操作")
+
+    def _sync_all_arkvale_operations(self) -> dict[str, bool]:
+        """[ArkVale] 同步所有 ArkVale 相关的异步操作（swap + digest）"""
+        swap_finished = self._sync_pending_swap_operations()
+        self._sync_pending_digest_operations()
+        return swap_finished
+
+    def set_swap_completion_callback(self, callback):
+        """[ArkVale] 设置 swap 完成回调函数"""
+        self.swap_completion_callback = callback
+        logger.debug("[ArkVale] swap 完成回调函数已设置")
+
+    def _swap_out_kv_caches_async(self, reqs_to_swap_out: dict[str, list[tuple[int, int]]], 
+                                  force_sync: bool = False) -> None:
+        """
+        [ArkVale] 异步版本：启动 GPU->CPU 复制，使用 swap_blocks 和单个流实现高效复制
+        
+        Args:
+            reqs_to_swap_out: 要 swap 的请求及其块对映射
+            force_sync: 是否强制同步等待复制完成（默认为异步）
+        """
+        # 更新 self.requests 中的每个请求的 cpu_block_ids
+        for req_id, block_pairs in reqs_to_swap_out.items():
+            gpu_block_ids, cpu_block_ids = zip(*block_pairs)
+            self.requests[req_id].cpu_block_ids = list(cpu_block_ids)
+
+        # 收集所有的块对映射
+        all_block_pairs = []
+        for block_pairs in reqs_to_swap_out.values():
+            all_block_pairs.extend(block_pairs)
+        
+        if not all_block_pairs:
+            return
+        
+        # 构建 block_mapping 张量 [num_pairs, 2]，第一列是源块号，第二列是目标块号
+        # 对于 swap out，GPU 块是源，CPU 块是目标
+        block_mapping = torch.tensor(all_block_pairs, dtype=torch.int64, device='cpu')
+        
+        # 使用单个流进行异步复制
+        swap_stream = self.kv_swap_streams[0]  # 只使用第一个流
+        
+        with record_function("swap_async_copy_launch"):
+            with torch.cuda.stream(swap_stream):
+                # 对每一层的 KV cache 执行 swap_blocks
+                for kv_cache, kv_cache_cpu in zip(self.kv_caches, self.kv_caches_cpu):
+                    # kv_cache 形状: [2, num_blocks, ...]，其中 [0] 是 key cache，[1] 是 value cache
+                    # 分别对 key 和 value cache 执行 swap
+                    ops.swap_blocks(kv_cache[0], kv_cache_cpu[0], block_mapping)
+                    ops.swap_blocks(kv_cache[1], kv_cache_cpu[1], block_mapping)
+        
+        if force_sync:
+            # 强制同步模式：等待复制完成
+            with record_function("swap_force_sync"):
+                swap_stream.synchronize()
+                logger.debug(f"[ArkVale] 已同步完成 {len(reqs_to_swap_out)} 个请求的 swap 操作")
+        else:
+            # 异步模式：使用事件跟踪完成状态，允许跨轮完成
+            with record_function("swap_async_event_setup"):
+                with torch.cuda.stream(self.sync_stream):
+                    # 等待 swap 流完成
+                    self.sync_stream.wait_stream(swap_stream)
+                    
+                    # 为每个请求创建并记录独立的完成事件
+                    for req_id in reqs_to_swap_out.keys():
+                        if req_id in self.swap_events:
+                            del self.swap_events[req_id]
+                        self.swap_events[req_id] = torch.cuda.Event()
+                        self.swap_events[req_id].record(self.sync_stream)
+            
+            logger.debug(f"[ArkVale] 已启动 {len(reqs_to_swap_out)} 个请求的异步 swap 操作（跨轮完成）")
+    
+    def _check_and_notify_swap_completion(self) -> list[str]:
+        """[ArkVale] 检查 swap 操作完成状态，并通过回调通知 scheduler"""
+        completed_reqs = []
+        
+        for req_id, event in list(self.swap_events.items()):
+            if event.query():  # 非阻塞检查事件是否完成
+                completed_reqs.append(req_id)
+                del self.swap_events[req_id]
+        
+        # 同时检查 digest 操作完成状态
+        digest_completed_reqs = []
+        if hasattr(self, 'digest_events'):
+            for req_id, event in list(self.digest_events.items()):
+                if event.query():  # 非阻塞检查事件是否完成
+                    digest_completed_reqs.append(req_id)
+                    del self.digest_events[req_id]
+                    logger.debug(f"[ArkVale] Digest 操作完成: {req_id}")
+        
+        if completed_reqs:
+            # 通过回调函数通知 scheduler
+            assert self.swap_completion_callback, "swap 完成回调函数未设置!"
+            self.swap_completion_callback(completed_reqs)
+            logger.debug(f"[ArkVale] 通知 scheduler: {len(completed_reqs)} 个请求的 swap 已完成")
+        
+        if digest_completed_reqs:
+            logger.debug(f"[ArkVale] Digest 计算完成的请求: {digest_completed_reqs}")
+        
+        return completed_reqs
+    
+    def _start_persistent_profiler(self):
+        """[ArkVale] 启动持久化的 PyTorch Profiler 以分析异步操作的 overlap"""
+        import os
+        os.makedirs(self.profiler_output_dir, exist_ok=True)
+        
+        profiler = profile(
+            activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+            record_shapes=True,
+            profile_memory=True,
+            with_stack=True,
+            with_flops=True
+        )
+        profiler.start()
+        logger.info(f"[ArkVale] 启动持久化 profiler，将收集 {self.profiler_max_steps} 轮数据")
+        return profiler
+    
+    def _stop_and_save_persistent_profiler(self):
+        """[ArkVale] 停止并保存持久化的 profiler 结果"""
+        if self.profiler_instance is None:
+            return
+            
+        self.profiler_instance.stop()
+        
+        import time
+        timestamp = int(time.time())
+        
+        # 保存 Chrome trace 格式
+        trace_path = f"{self.profiler_output_dir}/arkvale_overlap_trace_{timestamp}.json"
+        self.profiler_instance.export_chrome_trace(trace_path)
+        
+        # 保存详细的表格格式
+        table_path = f"{self.profiler_output_dir}/arkvale_overlap_table_{timestamp}.txt"
+        with open(table_path, 'w') as f:
+            f.write(f"=== ArkVale Profiler Results ({self.profiler_step_count} steps) ===\n\n")
+            f.write("=== CPU Time Analysis ===\n")
+            f.write(self.profiler_instance.key_averages().table(sort_by="cpu_time_total", row_limit=20))
+            f.write("\n\n=== CUDA Time Analysis ===\n")
+            f.write(self.profiler_instance.key_averages().table(sort_by="cuda_time_total", row_limit=20))
+            f.write("\n\n=== Memory Analysis ===\n")
+            f.write(self.profiler_instance.key_averages().table(sort_by="cpu_memory_usage", row_limit=20))
+        
+        logger.info(f"[ArkVale] Profiler 结果已保存 ({self.profiler_step_count} 轮): {trace_path}, {table_path}")
+        logger.info("[ArkVale] 使用 chrome://tracing 打开 .json 文件查看时间线分析")
+        
+        # 重置计数器以便下次 profiling
+        self.profiler_step_count = 0
+    
+    def __del__(self):
+        """[ArkVale] 析构函数，确保后台线程正确关闭"""
+        try:
+            self._shutdown_sync_thread()
+        except Exception as e:
+            if hasattr(self, 'logger'):
+                logger.error(f"[ArkVale] 析构时关闭同步线程失败: {e}")
+    
+    def shutdown(self):
+        """[ArkVale] 显式关闭方法，可以在不需要该对象时调用"""
+        self._shutdown_sync_thread()
