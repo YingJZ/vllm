@@ -170,6 +170,11 @@ class KVCacheCoordinator(ABC):
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         pass
 
+    @abstractmethod
+    def prepare_for_decoding(
+        self, request_id: str, page_budgets: int, n_sink_pages: int, n_win_pages: int
+    ) -> None:
+        pass
 
 class UnitaryKVCacheCoordinator(KVCacheCoordinator):
     """
@@ -204,6 +209,12 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
             use_eagle=self.use_eagle,
         )
         return hit_blocks, len(hit_blocks[0]) * self.block_size
+
+    def prepare_for_decoding(self, request_id: str, page_budgets: int,
+                            n_sink_pages: int, n_win_pages: int):
+        """[ArkVale] prepare_for_decoding"""
+        self.single_type_managers[0].prepare_for_decoding(
+            request_id, page_budgets, n_sink_pages, n_win_pages)
 
 
 class HybridKVCacheCoordinator(KVCacheCoordinator):

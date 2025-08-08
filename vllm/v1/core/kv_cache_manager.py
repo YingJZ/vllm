@@ -410,3 +410,18 @@ class KVCacheManager:
         """Creates a new KVCacheBlocks instance with no blocks."""
         return KVCacheBlocks(tuple([]
                                    for _ in range(self.num_kv_cache_groups)))
+
+    def prepare_for_decoding(self, request: Request, page_budgets: int, n_sink_pages: int, n_win_pages: int):
+        """[ArkVale] 1. 释放 prefill 阶段占用的显存 (除了 sink pages 和 win pages)
+                  2. 为 decode 阶段需要需要占用的显存预分配足够的空间
+
+            NOTE:  1. 共享块安全的实现;
+                  2. 需要倒序释放块(为了 hash caching 的正确性) <-- 似乎没办法实现？不确定会不会有问题
+                  3. 在实现时，注意 KVCacheManager.req_to_block_hashes 的更新！
+           
+            NOTE: 要符合 GPUModelRunner._init_layer_table 中对 layer_table 的定义！
+        """
+        self.req_to_block_hashes.pop(request.request_id, None)
+        self.coordinator.prepare_for_decoding(
+            request.request_id, page_budgets, n_sink_pages, n_win_pages
+        )    

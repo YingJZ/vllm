@@ -10,6 +10,9 @@ from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
 from vllm.v1.kv_cache_interface import (FullAttentionSpec, KVCacheSpec,
                                         MambaSpec, SlidingWindowSpec)
 from vllm.v1.request import Request
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
 
 
 class SingleTypeKVCacheManager(ABC):
@@ -174,6 +177,39 @@ class SingleTypeKVCacheManager(ABC):
 
         self.block_pool.free_blocks(ordered_blocks)
         self.num_cached_block.pop(request_id, None)
+
+    def prepare_for_decoding(
+        self, request_id: str, page_budgets: int, n_sink_pages: int,
+        n_win_pages: int) -> tuple[list[KVCacheBlock], ...]:
+        """ 
+            [ArkVale] 准备 request 的 block 以便于 decode 阶段
+                保留 request 的前 page_budgets - 1 个 block 和最后一个 block
+            
+            # NOTE: 以下为已经[废弃]的原实现方式
+            # [ArkVale] 1. 保留 request 的前 n_sink_pages 和后 n_win_pages + 1 个 block, 释放其余块
+            #          2. 申请中间的块
+        """
+        assert n_win_pages == 0, "当前实现不支持 win pages, 请将 n_win_pages 设置为 0"
+
+        original_block_ids = [block.block_id for block in self.req_to_blocks[request_id]]
+
+        # 释放不需要的块
+        req_blocks = self.req_to_blocks[request_id]
+        blocks_to_free = req_blocks[page_budgets - 1 : -1]
+        ordered_blocks = reversed(blocks_to_free)
+        self.block_pool.free_blocks(ordered_blocks)
+
+        # 拼接 self.req_to_blocks
+        self.req_to_blocks[request_id] = req_blocks[:page_budgets - 1] + req_blocks[-1:]
+        self.num_cached_block[request_id] = page_budgets
+
+        # 调试输出
+        new_block_ids = [block.block_id for block in self.req_to_blocks[request_id]]
+        logger.debug(
+            f"Request {request_id} prepared for decoding: "
+            f"Before: req_blocks={original_block_ids}, "
+            f"After: req_blocks={new_block_ids}."
+        )
 
     @abstractmethod
     def get_num_common_prefix_blocks(self, request_id: str,
