@@ -25,6 +25,7 @@ from vllm.v1.attention.backends.utils import validate_kv_sharing_target
 from vllm.arkvale.config import ArkValeConfig
 from torch.profiler import profile, record_function, ProfilerActivity
 from vllm.logger import init_logger
+from vllm.arkvale.benchmark import time_attn, time_estimate, time_recall, time_select
 
 logger = init_logger(__name__)
 
@@ -505,34 +506,39 @@ def swap_arkvale_pages(cls: Attention, attn_metadata: Any, arkvale_scores: list[
     assert len(req_ids) == len(arkvale_scores)
 
     for req_id, req_len, arkvale_score, req_block_id in zip(req_ids, req_lens, arkvale_scores, req_block_ids):
-        layer_table = cls.layer_tables[req_id][cls.layer_index]
-        req_cpu_block_id = req_cpu_block_ids[req_id]
-        assert cls.kv_cache_cpu is not None, "CPU KV cache is not initialized"
+        with time_select():
+            layer_table = cls.layer_tables[req_id][cls.layer_index]
+            req_cpu_block_id = req_cpu_block_ids[req_id]
+            assert cls.kv_cache_cpu is not None, "CPU KV cache is not initialized"
 
-        num_digest_blocks = (req_len - 1) // cls.block_size
-        start_idx, end_idx = n_sink_pages, num_digest_blocks - n_win_pages        
-        assert end_idx - start_idx >= topk, f"Not enough blocks: start_idx={start_idx}, end_idx={end_idx}, topk={topk}"
+            num_digest_blocks = (req_len - 1) // cls.block_size
+            start_idx, end_idx = n_sink_pages, num_digest_blocks - n_win_pages        
+            assert end_idx - start_idx >= topk, f"Not enough blocks: start_idx={start_idx}, end_idx={end_idx}, topk={topk}"
 
-        middle_scores = arkvale_score[start_idx:end_idx]
-        _, top_indices_relative = torch.topk(middle_scores, topk, largest=True)
-        top_indices = top_indices_relative + start_idx
+            middle_scores = arkvale_score[start_idx:end_idx]
+            _, top_indices_relative = torch.topk(middle_scores, topk, largest=True)
+            top_indices = top_indices_relative + start_idx
 
-        swap_in_page_indices = top_indices.cpu().numpy().tolist()
-        swap_out_indices = []
+            swap_in_page_indices_set = set(top_indices.cpu().numpy().tolist())
+            swap_out_indices = []
 
-        for i in range(n_sink_pages, n_sink_pages + topk):
-            if layer_table[i] not in swap_in_page_indices:
-                swap_out_indices.append(i)
-            else: 
-                swap_in_page_indices.remove(layer_table[i])
+            for i in range(n_sink_pages, n_sink_pages + topk):
+                current_page = layer_table[i].item()  # 确保是 Python int 类型
+                if current_page not in swap_in_page_indices_set:
+                    swap_out_indices.append(i)
+                else: 
+                    swap_in_page_indices_set.remove(current_page)
+            
+            swap_in_page_indices = list(swap_in_page_indices_set)
 
-        assert len(swap_in_page_indices) <= len(swap_out_indices), f"{len(swap_in_page_indices)} pages to swap in, {len(swap_out_indices)} pages to swap out"
-        for ind, swap_in_page_ind in zip(swap_out_indices, swap_in_page_indices):
-            # 将 swap_in_page 的内容写入到 GPU KV cache 中
-            # NOTE: 之前所有 block 相关的下标均为每个序列单独的 0, 1, 2 ...。这里需要根据每个序列的块表 block_ids 来将下标转化为全局 block id
-            swap_in_page(cls, cpu_block_id=req_cpu_block_id[swap_in_page_ind], gpu_block_id=req_block_id[ind])
-            # 更新 layer_table
-            layer_table[ind] = swap_in_page_ind
+        with time_recall():
+            assert len(swap_in_page_indices) <= len(swap_out_indices)
+            for ind, swap_in_page_ind in zip(swap_out_indices, swap_in_page_indices):
+                # 将 swap_in_page 的内容写入到 GPU KV cache 中
+                # NOTE: 之前所有 block 相关的下标均为每个序列单独的 0, 1, 2 ...。这里需要根据每个序列的块表 block_ids 来将下标转化为全局 block id
+                swap_in_page(cls, cpu_block_id=req_cpu_block_id[swap_in_page_ind], gpu_block_id=req_block_id[ind])
+                # 更新 layer_table
+                layer_table[ind] = swap_in_page_ind
         
         # logger.debug(f"layer{cls.layer_index} req{req_id}: layer_table = {layer_table} | swap in {swap_in_page_indices}, swap out {swap_out_indices}. ")
 
@@ -565,7 +571,8 @@ def unified_attention_with_output(
         # 计算重要性得分
         # NOTE: 每个 query 属于不同的 req_id, digest 也不同
         with record_function("calculate_arkvale_scores"):
-            arkvale_scores = calculate_arkvale_scores(self, attn_metadata, arkvale_query)  # list[Tensor]
+            with time_estimate():
+                arkvale_scores = calculate_arkvale_scores(self, attn_metadata, arkvale_query)  # list[Tensor]
 
         # 根据重要性得分交换 arkvale 页面
         with record_function("swap_arkvale_pages"):
@@ -573,14 +580,15 @@ def unified_attention_with_output(
 
         # NOTE: 这里没有"篡改" FlashAttentionMetadata, 而是在 _prepare_inputs() 中修改了 attn_metadata, 使其符合 arkvale 的需要
 
-    self.impl.forward(self,
-                      query,
-                      key,
-                      value,
-                      kv_cache,
-                      attn_metadata,
-                      output=output,
-                      output_scale=output_scale)
+    with time_attn():
+        self.impl.forward(self,
+                        query,
+                        key,
+                        value,
+                        kv_cache,
+                        attn_metadata,
+                        output=output,
+                        output_scale=output_scale)
 
     maybe_save_kv_layer_to_connector(layer_name, kv_cache)
 
