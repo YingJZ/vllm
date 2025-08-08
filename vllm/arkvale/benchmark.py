@@ -1,3 +1,4 @@
+import os
 import time
 import threading
 from typing import Dict, List, Optional
@@ -184,7 +185,7 @@ class AsyncSafeBenchmarkTimer:
 
 # 全局基准测试实例
 _global_benchmark = BenchmarkStats()
-_benchmark_enabled = True
+_benchmark_enabled = os.environ.get("ARKVALE_BENCHMARK", "false").lower() in ("true", "1", "yes")
 _use_async_safe_timing = True  # 默认使用异步安全计时
 _thread_local = threading.local()
 
