@@ -4291,17 +4291,6 @@ class CompilationConfig:
             ]
 
 
-# @config
-# @dataclass
-# class ArkValeConfig:
-#     """ArkVale 配置项
-#     page_budgets = cache_budgets // block_size
-#     topk = page_budgets - n_sink_pages - n_win_pages - 1
-#     """
-#     page_budgets: int = 128
-#     n_sink_pages: int = 1
-#     n_win_pages: int = 2
-
 @config
 @dataclass(config=ConfigDict(arbitrary_types_allowed=True))
 class VllmConfig:
